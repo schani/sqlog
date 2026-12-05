@@ -52,7 +52,17 @@ pub async fn run(
 ) -> anyhow::Result<bool> {
     anyhow::ensure!(cfg.producers > 0, "need at least one producer");
     anyhow::ensure!(cfg.accounts > 0 && cfg.clients > 0 && !cfg.duration.is_zero(), "accounts, clients and duration must be positive");
-    let mut nodes = Vec::new();
+    anyhow::ensure!(cfg.accounts as u128 <= (i64::MAX / INITIAL_BALANCE) as u128, "too many accounts");
+    struct StopOnDrop(Vec<(&'static str, std::sync::Arc<SqlNode>)>);
+    impl Drop for StopOnDrop {
+        fn drop(&mut self) {
+            for (_, n) in &self.0 {
+                n.stop();
+            }
+        }
+    }
+    let mut nodes_guard = StopOnDrop(Vec::new());
+    let nodes = &mut nodes_guard.0;
     for (role, count, producer) in [("producer", cfg.producers, true), ("writer", cfg.writers, false), ("reader", cfg.readers, false)] {
         for _ in 0..count {
             // Only producers snapshot, so readers and writers don't repeat their work.
@@ -173,7 +183,7 @@ pub async fn run(
     // Every node must converge to the same bytes.
     let target = nodes.iter().map(|(_, n)| n.progress().fx_next).max().unwrap_or(0);
     let t = Instant::now();
-    for (_, n) in &nodes {
+    for (_, n) in nodes.iter() {
         n.wait_fx(target).await;
     }
     println!("all nodes at effect {target} after {:.2?}", t.elapsed());
@@ -191,7 +201,7 @@ pub async fn run(
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         let hi = nodes.iter().map(|(_, n)| n.progress().fx_next).max().unwrap_or(0);
-        for (_, n) in &nodes {
+        for (_, n) in nodes.iter() {
             n.wait_fx(hi).await;
         }
         let digests: Vec<_> = nodes.iter().map(|(_, n)| n.digest()).collect();
@@ -213,9 +223,6 @@ pub async fn run(
         if integrity { "ok" } else { "FAILED" },
         if conserved { "ok" } else { "WRONG" }
     );
-    for (_, n) in &nodes {
-        n.stop();
-    }
     let ok = same && integrity && conserved;
     println!("{}", if ok { "PASS" } else { "FAIL" });
     Ok(ok)

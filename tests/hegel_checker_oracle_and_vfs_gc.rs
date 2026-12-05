@@ -339,7 +339,6 @@ fn page_store_multi_pin_gc_and_restore_shrink_regrow_hegel(tc: hegel::TestCase) 
     let mut model: BTreeMap<i64, String> = BTreeMap::new();
     // Pinned readers: `(connection, expected_rows_at_pin_version)`.
     let mut pinned: Vec<(Connection, Vec<(i64, String)>)> = Vec::new();
-    let mut saved_snapshots: Vec<(Vec<Page>, u32, BTreeMap<i64, String>)> = Vec::new();
 
     let steps = tc.draw(gs::integers::<usize>().min_value(8).max_value(20));
     for step in 0..steps {
@@ -379,10 +378,6 @@ fn page_store_multi_pin_gc_and_restore_shrink_regrow_hegel(tc: hegel::TestCase) 
                     assert_eq!(read_all_rows(&r), expected, "initial pinned read mismatch");
                     pinned.push((r, expected));
                 }
-                // Also capture a full snapshot for later `install_at` restore jump.
-                if saved_snapshots.len() < 3 {
-                    saved_snapshots.push((store.capture(), store.latest_size(), model.clone()));
-                }
             }
             5 => {
                 // Release one pinned reader so GC floor can advance on subsequent installs.
@@ -397,16 +392,40 @@ fn page_store_multi_pin_gc_and_restore_shrink_regrow_hegel(tc: hegel::TestCase) 
                 }
             }
             _ => {
-                // Simulate a snapshot restore jump (`install_at` with version gap + possible shrink/regrow).
-                if let Some((pages, db_pages, snap_model)) = saved_snapshots.first().cloned() {
-                    let jump = tc.draw(gs::integers::<u64>().min_value(2).max_value(10));
-                    let new_v = store.latest() + jump;
-                    let numbered: Vec<(u32, Page)> = pages.into_iter().enumerate().map(|(i, p)| (i as u32 + 1, p)).collect();
-                    store.install_at(new_v, numbered, db_pages);
-                    model = snap_model;
-                    drop(exec);
-                    exec = open_exec_conn(&store_name);
+                // Simulate a forward snapshot restore jump (`install_at` with version gap +
+                // shrink or regrow) produced by another node ahead of us, keeping SQLite's
+                // file change counter monotonic just like `SqlNode::restore()`.
+                let ahead_name = format!("{store_name}-ahead-{step}");
+                let ahead = PageStore::new();
+                vfs::register_store(&ahead_name, ahead.clone());
+                let cur_pages: Vec<(u32, Page)> =
+                    store.capture().into_iter().enumerate().map(|(i, p)| (i as u32 + 1, p)).collect();
+                ahead.install(cur_pages, store.latest_size());
+                let ahead_exec = open_exec_conn(&ahead_name);
+                if tc.draw(gs::booleans()) {
+                    let id = tc.draw(gs::integers::<i64>().min_value(1).max_value(20));
+                    let len = tc.draw(gs::integers::<usize>().min_value(16).max_value(6000));
+                    let ch = (b'A' + (step % 26) as u8) as char;
+                    let val: String = std::iter::repeat_n(ch, len).collect();
+                    ahead_exec.execute("INSERT OR REPLACE INTO kv VALUES (?1, ?2)", rusqlite::params![id, val]).unwrap();
+                    model.insert(id, val);
+                } else {
+                    let cutoff = tc.draw(gs::integers::<i64>().min_value(1).max_value(20));
+                    ahead_exec.execute("DELETE FROM kv WHERE id >= ?1", [cutoff]).unwrap();
+                    ahead_exec.execute_batch("VACUUM").unwrap();
+                    model.retain(|&k, _| k < cutoff);
                 }
+                ahead.commit_pending();
+                drop(ahead_exec);
+
+                let jump = tc.draw(gs::integers::<u64>().min_value(2).max_value(10));
+                let new_v = store.latest() + jump;
+                let numbered: Vec<(u32, Page)> =
+                    ahead.capture().into_iter().enumerate().map(|(i, p)| (i as u32 + 1, p)).collect();
+                store.install_at(new_v, numbered, ahead.latest_size());
+                vfs::unregister_store(&ahead_name);
+                drop(exec);
+                exec = open_exec_conn(&store_name);
             }
         }
 
@@ -443,6 +462,9 @@ fn page_store_multi_pin_gc_and_restore_shrink_regrow_hegel(tc: hegel::TestCase) 
     assert_eq!(fresh.query_row::<String, _, _>("PRAGMA integrity_check", [], |r| r.get(0)).unwrap(), "ok");
     // Ensure captured pages all have exact PAGE_SIZE.
     assert!(store.capture().iter().all(|p| p.len() == PAGE_SIZE));
+    drop(fresh);
+    drop(exec);
+    vfs::unregister_store(&store_name);
 }
 
 // ============================================================================

@@ -169,8 +169,13 @@ async fn worker(a: Arc<Args>, host: String, store: Option<Arc<dyn Store>>, id: u
 
 #[allow(clippy::too_many_arguments)]
 async fn drive(a: &Args, host: &str, store: Option<&dyn Store>, id: usize, t0: Instant, warm: Instant, end: Instant, t: &mut Tally) -> anyhow::Result<()> {
-    let mut c = Conn::connect(host).await?;
-    let (b, run) = (&a.bucket, std::process::id());
+    static RUN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let mut conn = match store {
+        None => Some(Conn::connect(host).await?),
+        Some(_) => None,
+    };
+    let b = &a.bucket;
+    let run = format!("{}-{}", std::process::id(), RUN.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
     let mut rng = 0x9E37_79B9_7F4A_7C15u64 ^ (id as u64 + 1).wrapping_mul(0x2545_F491_4F6C_DD1D);
     let mut req = Vec::with_capacity(256 + a.size);
     let body = bytes::Bytes::from(vec![b'x'; a.size]);
@@ -187,6 +192,7 @@ async fn drive(a: &Args, host: &str, store: Option<&dyn Store>, id: usize, t0: I
             }
             200
         } else if a.op == Op::Cas {
+            let c = conn.as_mut().unwrap();
             let path = format!("/{b}/load/cas");
             request(&mut req, "GET", host, &path, "", 0);
             c.send(&req).await?;
@@ -202,6 +208,7 @@ async fn drive(a: &Args, host: &str, store: Option<&dyn Store>, id: usize, t0: I
                 if conflict { 200 } else { s }
             }
         } else {
+            let c = conn.as_mut().unwrap();
             for j in 0..a.pipeline {
                 let n = i * a.pipeline + j;
                 match a.op {
@@ -352,7 +359,9 @@ mod tests {
         });
         let endpoint = format!("http://{addr}");
         main(args(&endpoint, Op::Create, 4, 4, None)).unwrap();
+        main(args(&endpoint, Op::Create, 2, 1, None)).unwrap();
         main(args(&endpoint, Op::Cas, 4, 1, None)).unwrap();
+        main(args(&endpoint, Op::Create, 2, 1, Some(Client::Lean))).unwrap();
         main(args(&endpoint, Op::Create, 2, 1, Some(Client::Lean))).unwrap();
         srv.abort();
         rt.shutdown_background();

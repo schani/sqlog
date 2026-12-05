@@ -391,7 +391,7 @@ impl SqlNode {
             // Trims and snapshot announcements are versions that change nothing.
             other => {
                 self.store.install(Vec::new(), self.store.latest_size());
-                self.advanced(r.seq, self.progress().cmd_next);
+                self.advanced(r.seq, self.progress().cmd_next, false);
                 if let Some(FxRecord::Snapshot(m)) = other {
                     self.announced(m);
                 }
@@ -411,7 +411,7 @@ impl SqlNode {
 
     /// Publishes progress and hands out this node's outcomes after effect `seq` is installed.
     fn finish_effect(&self, seq: u64, fx: &Effect) {
-        self.advanced(seq, fx.cmd_to);
+        self.advanced(seq, fx.cmd_to, !fx.outcomes.is_empty());
         let mut waiters = self.waiters.lock().unwrap();
         for b in fx.outcomes.iter().filter(|b| b.writer == self.id) {
             if let Some(senders) = waiters.remove(&b.batch_no) {
@@ -423,14 +423,13 @@ impl SqlNode {
     }
 
     /// Publishes progress after effect log record `seq` is installed, and starts a snapshot if
-    /// one is due: when the commands covered cross a multiple of `snapshot_every`, so every
-    /// node picks the same versions. A snapshot's own records add one command record, its
-    /// trim, so an idle database stops taking snapshots.
-    fn advanced(&self, seq: u64, cmd_next: u64) {
+    /// one is due: when an effect carrying client batches crosses a multiple of `snapshot_every`,
+    /// so every node picks the same versions and trim-only effects never re-trigger snapshots.
+    fn advanced(&self, seq: u64, cmd_next: u64, has_outcomes: bool) {
         let version = seq + 1;
         let before = self.progress.send_replace(Progress { fx_next: version, cmd_next }).cmd_next;
         let every = self.config.snapshot_every;
-        if every == 0 || before / every == cmd_next / every || self.newest_snapshot() >= version || self.snapshotting.swap(true, Relaxed) {
+        if !has_outcomes || every == 0 || before / every == cmd_next / every || self.newest_snapshot() >= version || self.snapshotting.swap(true, Relaxed) {
             return;
         }
         let _ = self.snapshot_tx.send(Capture { version, cmd_next, pages: self.store.capture() });

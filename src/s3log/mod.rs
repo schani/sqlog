@@ -422,6 +422,7 @@ impl<S: StateMachine> Replica<S> {
     /// meanwhile neither a new effect appeared nor the watermark moved (producers raise it
     /// every cycle), runs a producer cycle itself.
     pub async fn drive(&self, name: &str, stall: std::ops::RangeInclusive<Duration>) -> anyhow::Result<Outcome> {
+        anyhow::ensure!(stall.start() <= stall.end(), "stall range must be non-empty");
         let mut rx = match self.register(name) {
             Ok(rx) => rx,
             Err(n) => return self.log.find(name, n).await,

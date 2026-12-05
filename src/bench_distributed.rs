@@ -235,6 +235,12 @@ pub struct Worker {
     session: Mutex<Session>,
 }
 
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.node.stop();
+    }
+}
+
 fn valid_accounts(accounts: usize) -> anyhow::Result<()> {
     ensure!(accounts > 0 && accounts as u128 <= (i64::MAX / INITIAL_BALANCE) as u128, "invalid account count");
     Ok(())

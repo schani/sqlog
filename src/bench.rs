@@ -28,13 +28,27 @@ pub async fn run(make_log: impl AsyncFn() -> anyhow::Result<Arc<dyn Log>>, cfg: 
         cfg.writers > 0 && cfg.accounts > 0 && cfg.clients > 0 && !cfg.duration.is_zero(),
         "writers, accounts, clients and duration must be positive"
     );
+    anyhow::ensure!(cfg.accounts as u128 <= (i64::MAX / INITIAL_BALANCE) as u128, "too many accounts");
+    struct StopOnDrop(Vec<Arc<Node>>);
+    impl Drop for StopOnDrop {
+        fn drop(&mut self) {
+            for n in &self.0 {
+                n.stop();
+            }
+        }
+    }
+    let mut stop_guard = StopOnDrop(Vec::with_capacity(cfg.writers + cfg.replicas));
     let mut writers = Vec::new();
     for _ in 0..cfg.writers {
-        writers.push(Node::start(make_log().await?, cfg.node.clone()));
+        let n = Node::start(make_log().await?, cfg.node.clone());
+        stop_guard.0.push(n.clone());
+        writers.push(n);
     }
     let mut replicas = Vec::new();
     for _ in 0..cfg.replicas {
-        replicas.push(Node::start(make_log().await?, cfg.node.clone()));
+        let n = Node::start(make_log().await?, cfg.node.clone());
+        stop_guard.0.push(n.clone());
+        replicas.push(n);
     }
 
     let t0 = Instant::now();

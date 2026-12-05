@@ -14,6 +14,7 @@ use anyhow::anyhow;
 use bytes::Bytes;
 use serde::Serialize;
 use tokio::sync::{Mutex, mpsc, oneshot, watch};
+use tokio::task::AbortHandle;
 use tokio::time::{Instant, timeout_at};
 
 use crate::log::{AppendError, Log, Record};
@@ -73,6 +74,7 @@ pub struct Node {
     batch_no: AtomicU64,
     /// Outcomes of this node's batches, by batch number, with the seq they were applied at.
     own_outcomes: std::sync::Mutex<HashMap<u64, (u64, Vec<Outcome>)>>,
+    tasks: std::sync::Mutex<Vec<AbortHandle>>,
     pub stats: Stats,
 }
 
@@ -101,11 +103,20 @@ impl Node {
             submit,
             batch_no: AtomicU64::new(0),
             own_outcomes: Default::default(),
+            tasks: Default::default(),
             stats: Stats::default(),
         });
-        tokio::spawn(node.clone().write_loop(rx));
-        tokio::spawn(node.clone().tail_loop());
+        let write_handle = tokio::spawn(node.clone().write_loop(rx)).abort_handle();
+        let tail_handle = tokio::spawn(node.clone().tail_loop()).abort_handle();
+        node.tasks.lock().unwrap().extend([write_handle, tail_handle]);
         node
+    }
+
+    /// Stops the node's background writer and tailer loops; pending submissions fail with an error.
+    pub fn stop(&self) {
+        for t in self.tasks.lock().unwrap().drain(..) {
+            t.abort();
+        }
     }
 
     pub async fn submit(&self, proc: Proc) -> anyhow::Result<TxnResult> {
