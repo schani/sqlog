@@ -174,7 +174,7 @@ pub type Watermark = (String, Option<String>);
 
 impl S3Log {
     pub fn new(store: Arc<dyn Store>, prefix: &str, config: Config) -> Self {
-        Self { store, prefix: prefix.to_string(), config, requests: Default::default() }
+        Self { store, prefix: prefix.trim_matches('/').to_string(), config, requests: Default::default() }
     }
 
     fn count(&self, op: &str, key: &str) {
@@ -183,7 +183,7 @@ impl S3Log {
     }
 
     fn path(&self, key: &str) -> String {
-        format!("{}/{key}", self.prefix)
+        if self.prefix.is_empty() { key.to_string() } else { format!("{}/{key}", self.prefix) }
     }
 
     async fn get(&self, key: &str) -> anyhow::Result<Option<(Bytes, String)>> {
@@ -235,6 +235,9 @@ impl S3Log {
 
     /// Lists command names after `after` and up to `upto`, ascending, at most `max`.
     pub async fn commands(&self, after: &str, upto: &str, max: usize) -> anyhow::Result<Vec<String>> {
+        if max == 0 {
+            return Ok(Vec::new());
+        }
         let dir = self.path("cmd");
         self.count("LIST", "cmd");
         let from = match after {
@@ -243,10 +246,12 @@ impl S3Log {
         };
         let mut list = self.store.list(&dir, &from);
         let mut names: Vec<String> = Vec::new();
-        while let Some(key) = list.try_next().await? {
+        while names.len() < max
+            && let Some(key) = list.try_next().await?
+        {
             let name = key.rsplit_once('/').context("bad command key")?.1.to_string();
             anyhow::ensure!(name.as_str() > names.last().map_or(after, String::as_str), "listing out of order at {name}");
-            if name.as_str() > upto || names.len() == max {
+            if name.as_str() > upto {
                 break;
             }
             names.push(name);

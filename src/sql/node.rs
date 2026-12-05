@@ -875,7 +875,9 @@ enum Executed {
 /// Execution goes on past a doomed transaction to find the others that fail, since that data
 /// changes no outcome; but sizes then include it, so the first that doesn't fit ends the run.
 /// Transactions in `doomed`, by command position and index, abort without running.
-fn execute_record(conn: &Connection, r: &Record, fits: Option<&dyn Fn(&BatchOutcome, u32) -> bool>, doomed: &BTreeMap<(u64, usize), String>) -> anyhow::Result<Executed> {
+type FitsFn<'a> = &'a dyn Fn(&BatchOutcome, u32) -> bool;
+
+fn execute_record(conn: &Connection, r: &Record, fits: Option<FitsFn<'_>>, doomed: &BTreeMap<(u64, usize), String>) -> anyhow::Result<Executed> {
     conn.execute_batch(
         "BEGIN IMMEDIATE;
          CREATE TABLE IF NOT EXISTS _sqlog_meta(id INTEGER PRIMARY KEY CHECK (id = 0), cmd_next INTEGER NOT NULL);

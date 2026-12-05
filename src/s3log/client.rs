@@ -195,7 +195,9 @@ impl Store for S3Client {
     }
 
     fn list<'a>(&'a self, dir: &str, after: &str) -> BoxStream<'a, anyhow::Result<String>> {
-        let (prefix, after) = (format!("{dir}/"), after.to_string());
+        let dir = dir.trim_matches('/');
+        let prefix = if dir.is_empty() { String::new() } else { format!("{dir}/") };
+        let after = after.to_string();
         // None once the last page is read.
         stream::try_unfold(Some(None::<String>), move |token| {
             let (prefix, after) = (prefix.clone(), after.clone());

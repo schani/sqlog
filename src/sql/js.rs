@@ -41,7 +41,11 @@ const PRELUDE: &str = r#"
     query(sql, params) { return unwrap(query(sql, JSON.stringify(params ?? []))); },
     exec(sql, params) { return unwrap(exec(sql, JSON.stringify(params ?? []))); },
   };
-  globalThis.__call = (f, args) => JSON.stringify(f(JSON.parse(args), db)) ?? "null";
+  // Indirect strict eval runs each script in a fresh ephemeral lexical/variable scope with
+  // no access to this closure's locals, so nothing can leak into the global lexical environment.
+  const indEval = eval;
+  globalThis.__call = (code, args) =>
+    JSON.stringify(indEval("'use strict';\n(function (args, db) {\n" + code + "\n})")(JSON.parse(args), db)) ?? "null";
   delete globalThis.__query;
   delete globalThis.__exec;
 
@@ -160,9 +164,8 @@ pub fn run(conn: &Connection, code: &str, args: &Json) -> Result<Json, String> {
         CONN.set(conn);
         let result = ctx.with(|ctx| {
             let call = || -> rquickjs::Result<String> {
-                let f: Function = ctx.eval(format!("(function (args, db) {{\n'use strict';\n{code}\n}})"))?;
                 let call: Function = ctx.globals().get("__call")?;
-                call.call((f, args.to_string()))
+                call.call((code, args.to_string()))
             };
             call().map_err(|e| match e {
                 rquickjs::Error::Exception => {
@@ -256,11 +259,29 @@ mod tests {
             "JSON.parse = () => 1",
             "db.query = () => 1",
             "Promise.resolve().then(() => { throw 1; }); globalThis.x = 1",
+            "return 1; }); globalThis.escaped = 1; (function () {",
         ] {
             assert!(run(&c, code, &Json::Null).is_err(), "{code} succeeded");
         }
-        let r = run(&c, "return [typeof leak, [].leak ?? null, JSON.parse('2'), db.query('SELECT 1 AS one')]", &Json::Null);
-        assert_eq!(r.unwrap(), serde_json::json!(["undefined", null, 2, [{ "one": 1 }]]));
+        // Even if code closes the wrapper and declares top-level lexical/var bindings, strict
+        // indirect eval scopes them to that single call so nothing leaks to subsequent calls.
+        for code in [
+            "}); let leaked_let = 42; (function () { return leaked_let;",
+            "}); const leaked_const = 99; (function () { return leaked_const;",
+            "}); class LeakedClass {} (function () { return 1;",
+            "}); var leaked_var = 7; (function () { return leaked_var;",
+        ] {
+            let _ = run(&c, code, &Json::Null);
+        }
+        let r = run(
+            &c,
+            "return [typeof leak, typeof leaked_let, typeof leaked_const, typeof LeakedClass, typeof leaked_var, typeof escaped, typeof query, typeof exec, typeof unwrap, typeof indEval, [].leak ?? null, JSON.parse('2'), db.query('SELECT 1 AS one')]",
+            &Json::Null,
+        );
+        assert_eq!(
+            r.unwrap(),
+            serde_json::json!(["undefined", "undefined", "undefined", "undefined", "undefined", "undefined", "undefined", "undefined", "undefined", "undefined", null, 2, [{ "one": 1 }]])
+        );
     }
 
     #[test]

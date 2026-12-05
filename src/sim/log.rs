@@ -151,6 +151,10 @@ impl Stream {
         self.records.lock().unwrap().len() as u64
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
     /// The trim point.
     pub fn start(&self) -> u64 {
         self.start.load(Relaxed)
