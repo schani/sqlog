@@ -160,6 +160,12 @@ pub struct SqlNode {
     pub stats: SqlStats,
 }
 
+impl Drop for SqlNode {
+    fn drop(&mut self) {
+        vfs::unregister_store(&self.name);
+    }
+}
+
 impl SqlNode {
     pub fn start(logs: Logs, config: SqlConfig) -> Arc<Self> {
         let id = config.id.unwrap_or_else(rand::random);
@@ -235,6 +241,10 @@ impl SqlNode {
 
     pub fn progress(&self) -> Progress {
         *self.progress.borrow()
+    }
+
+    pub fn is_snapshotting(&self) -> bool {
+        self.snapshotting.load(Relaxed)
     }
 
     /// Waits until applied effects cover command records before `cmd_seq`.

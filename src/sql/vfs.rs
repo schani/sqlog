@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::ptr;
-use std::sync::{Arc, LazyLock, Mutex, Once};
+use std::sync::{Arc, LazyLock, Mutex, Once, Weak};
 
 use rusqlite::ffi;
 use xxhash_rust::xxh3::Xxh3;
@@ -310,14 +310,19 @@ pub fn digest(pages: &[Page]) -> u64 {
 
 // --- VFS -------------------------------------------------------------------------------
 
-static STORES: LazyLock<Mutex<HashMap<String, Arc<PageStore>>>> = LazyLock::new(Default::default);
+static STORES: LazyLock<Mutex<HashMap<String, Weak<PageStore>>>> = LazyLock::new(Default::default);
 static REGISTER: Once = Once::new();
 const PREFIX: &str = "sqlog:";
 
 /// Makes `store` openable as `path(name, exec)` through the `sqlog` VFS.
 pub fn register_store(name: &str, store: Arc<PageStore>) {
     register_vfs();
-    STORES.lock().unwrap().insert(name.to_string(), store);
+    STORES.lock().unwrap().insert(name.to_string(), Arc::downgrade(&store));
+}
+
+/// Removes `name` from the VFS registry.
+pub fn unregister_store(name: &str) {
+    STORES.lock().unwrap().remove(name);
 }
 
 pub fn path(name: &str, exec: bool) -> String {
@@ -395,7 +400,7 @@ unsafe extern "C" fn x_open(
         if let Some(n) = ours(name).filter(|_| flags & ffi::SQLITE_OPEN_MAIN_DB != 0) {
             let rest = &n[PREFIX.len()..];
             let Some((store_name, view)) = rest.rsplit_once(':') else { return ffi::SQLITE_CANTOPEN };
-            let Some(store) = STORES.lock().unwrap().get(store_name).cloned() else { return ffi::SQLITE_CANTOPEN };
+            let Some(store) = STORES.lock().unwrap().get(store_name).and_then(Weak::upgrade) else { return ffi::SQLITE_CANTOPEN };
             ptr::write(
                 file as *mut File,
                 File {

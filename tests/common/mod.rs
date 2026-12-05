@@ -467,7 +467,17 @@ pub async fn wait_sql_quiesced(
 ) {
     let at_tail = |n: &Arc<sqlog::sql::node::SqlNode>| {
         let p = n.progress();
-        p.cmd_next == s2.len(cmd) && p.fx_next == s2.len(fx)
+        !n.is_snapshotting() && p.cmd_next == s2.len(cmd) && p.fx_next == s2.len(fx)
+    };
+    let state = || {
+        (
+            s2.len(cmd),
+            s2.len(fx),
+            s2.len(snap),
+            s2.trim_point(cmd),
+            s2.trim_point(fx),
+            s2.trim_point(snap),
+        )
     };
     let deadline = tokio::time::Instant::now() + timeout;
     while tokio::time::Instant::now() < deadline {
@@ -475,13 +485,13 @@ pub async fn wait_sql_quiesced(
             tokio::time::sleep(Duration::from_millis(20)).await;
             continue;
         }
-        let tails = (s2.len(cmd), s2.len(fx), s2.len(snap));
+        let before = state();
         tokio::time::sleep(Duration::from_millis(120)).await;
-        if tails == (s2.len(cmd), s2.len(fx), s2.len(snap)) && nodes.iter().all(at_tail) {
+        if before == state() && nodes.iter().all(at_tail) {
             return;
         }
     }
-    let prog: Vec<_> = nodes.iter().map(|n| n.progress()).collect();
+    let prog: Vec<_> = nodes.iter().map(|n| (n.progress(), n.is_snapshotting())).collect();
     panic!(
         "nodes did not reach quiescent tail: progress={prog:?}, streams=({cmd}:{}, {fx}:{}, {snap}:{})",
         s2.len(cmd),

@@ -49,6 +49,7 @@ pub fn main(a: Args) -> anyhow::Result<()> {
 /// everything on the calling thread.
 pub fn runtime(threads: Option<usize>) -> anyhow::Result<tokio::runtime::Runtime> {
     let n = threads.unwrap_or(std::thread::available_parallelism()?.get());
+    anyhow::ensure!(n > 0, "threads must be positive");
     let mut b = if n == 1 { tokio::runtime::Builder::new_current_thread() } else { tokio::runtime::Builder::new_multi_thread() };
     if n > 1 {
         b.worker_threads(n);
@@ -93,7 +94,7 @@ pub async fn serve(listener: TcpListener) -> anyhow::Result<()> {
 
 async fn handle(store: Arc<Store>, req: Request<Incoming>) -> Result<Resp, hyper::Error> {
     let (parts, body) = req.into_parts();
-    let path = &parts.uri.path()[1..];
+    let path = parts.uri.path().strip_prefix('/').unwrap_or(parts.uri.path());
     let Some(full) = decode(path, false) else { return Ok(error(StatusCode::BAD_REQUEST, "InvalidURI")) };
     let (bucket, key) = full.split_once('/').unwrap_or((&*full, ""));
     let not_implemented = || error(StatusCode::NOT_IMPLEMENTED, "NotImplemented");
