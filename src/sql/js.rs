@@ -58,9 +58,9 @@ const PRELUDE: &str = r#"
     }
     freeze(Object.getPrototypeOf(o));
   };
-  const gen = function* () {};
+  const gen = function* () {}, afn = async function () {}, agen = async function* () {};
   [globalThis, db, [].values(), new Map().entries(), new Set().values(), ""[Symbol.iterator](), /x/g[Symbol.matchAll](""),
-   gen, gen(), new Uint8Array(0)].forEach(freeze);
+   gen, gen(), afn, agen, agen(), new Uint8Array(0)].forEach(freeze);
 })();
 "#;
 

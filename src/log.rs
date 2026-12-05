@@ -54,13 +54,16 @@ impl MemLog {
         Self { records: Mutex::new((Vec::new(), 0)), appended: Notify::new(), latency, lost_ack }
     }
 
-    async fn land(&self, expected: Option<u64>, body: Bytes, command: bool) -> Result<u64, AppendError> {
+    async fn land(&self, expected: Option<u64>, body: Bytes, trim_to: Option<u64>) -> Result<u64, AppendError> {
         sleep(self.latency / 2).await;
         let result = {
-            let (records, _) = &mut *self.records.lock().unwrap();
+            let (records, start) = &mut *self.records.lock().unwrap();
             let tail = records.len() as u64;
             if expected.is_none_or(|e| e == tail) {
-                records.push(Record { seq: tail, body, command });
+                records.push(Record { seq: tail, body, command: trim_to.is_some() });
+                if let Some(seq) = trim_to {
+                    *start = (*start).max(seq.min(tail + 1));
+                }
                 Ok(tail)
             } else {
                 Err(AppendError::Mismatch { tail })
@@ -78,7 +81,7 @@ impl MemLog {
 #[async_trait]
 impl Log for MemLog {
     async fn append(&self, expected: Option<u64>, body: Bytes) -> Result<u64, AppendError> {
-        self.land(expected, body, false).await
+        self.land(expected, body, None).await
     }
 
     async fn read(&self, from: u64, wait: Duration) -> anyhow::Result<Vec<Record>> {
@@ -104,9 +107,7 @@ impl Log for MemLog {
     }
 
     async fn trim(&self, seq: u64) -> anyhow::Result<()> {
-        let at = self.land(None, Bytes::new(), true).await.map_err(|e| anyhow::anyhow!("{e:?}"))?;
-        let mut records = self.records.lock().unwrap();
-        records.1 = records.1.max(seq.min(at + 1));
+        self.land(None, Bytes::new(), Some(seq)).await.map_err(|e| anyhow::anyhow!("{e:?}"))?;
         Ok(())
     }
 }

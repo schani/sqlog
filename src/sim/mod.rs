@@ -119,7 +119,9 @@ fn child(seed: u64, args: &SimArgs) -> Result<Report, String> {
 
 fn sweep(args: &SimArgs) -> anyhow::Result<bool> {
     let jobs = args.jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()));
-    let queue: Mutex<VecDeque<u64>> = Mutex::new((args.start..args.start + args.seeds).collect());
+    anyhow::ensure!(jobs > 0, "jobs must be positive");
+    let end = args.start.checked_add(args.seeds).ok_or_else(|| anyhow::anyhow!("seed range overflow"))?;
+    let queue: Mutex<VecDeque<u64>> = Mutex::new((args.start..end).collect());
     let results: Mutex<Vec<(u64, Result<Report, String>)>> = Mutex::new(Vec::new());
     let t0 = Instant::now();
     std::thread::scope(|s| {
