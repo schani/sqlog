@@ -23,6 +23,8 @@ use super::node::{json_to_sql, value_to_json};
 
 /// QuickJS calls the interrupt handler about every 10,000 operations.
 const MAX_INTERRUPTS: u32 = 10_000;
+/// Cap on promise reaction jobs per transaction; short callbacks don't trip `MAX_INTERRUPTS` quickly.
+const MAX_JOBS: u32 = 10_000;
 const MAX_MEMORY: usize = 64 << 20;
 const MAX_STACK: usize = 1 << 20;
 
@@ -98,6 +100,9 @@ fn setup() -> rquickjs::Result<Js> {
         let mut r = rej_tracker.borrow_mut();
         if is_handled {
             r.unhandled = r.unhandled.saturating_sub(1);
+            if r.unhandled == 0 {
+                r.first = None;
+            }
         } else {
             r.unhandled += 1;
             let msg = reason
@@ -169,7 +174,12 @@ pub fn run(conn: &Connection, code: &str, args: &Json) -> Result<Json, String> {
             })
         });
         let mut job_err = None;
+        let mut jobs = 0u32;
         while rt.is_job_pending() {
+            jobs += 1;
+            if jobs > MAX_JOBS {
+                break;
+            }
             if let Err(e) = rt.execute_pending_job() {
                 job_err = Some(e.to_string());
                 break;
@@ -178,9 +188,11 @@ pub fn run(conn: &Connection, code: &str, args: &Json) -> Result<Json, String> {
         CONN.set(std::ptr::null());
         let rej = rejections.take();
         // A context that ran out of operations or memory, or whose jobs failed, may be left in
-        // a bad state.
-        let exhausted = interrupts.get() > MAX_INTERRUPTS;
-        if exhausted || job_err.is_some() || rt.is_job_pending() || rej.oom || result.as_ref().is_err_and(|e| e.contains("out of memory")) {
+        // a bad state. QuickJS can throw/reject with JS_NULL when allocating an Error itself OOMs.
+        let exhausted = interrupts.get() > MAX_INTERRUPTS || jobs > MAX_JOBS;
+        let high_mem = (rt.memory_usage().malloc_size as usize) >= MAX_MEMORY / 2;
+        let oom = rej.oom || result.as_ref().is_err_and(|e| e.contains("out of memory")) || (high_mem && (result.is_err() || rej.unhandled > 0));
+        if exhausted || job_err.is_some() || rt.is_job_pending() || oom || high_mem {
             *js = None;
         }
         if exhausted {
@@ -189,9 +201,13 @@ pub fn run(conn: &Connection, code: &str, args: &Json) -> Result<Json, String> {
         if let Some(err) = job_err {
             return Err(format!("JavaScript job failed: {err}"));
         }
-        let out = result?;
+        let out = result.map_err(|e| if oom && !e.contains("out of memory") { "JavaScript ran out of memory".into() } else { e })?;
         if rej.unhandled > 0 {
-            return Err(rej.first.unwrap_or_else(|| "unhandled promise rejection".into()));
+            let msg = rej.first.unwrap_or_else(|| "unhandled promise rejection".into());
+            if oom && !msg.contains("out of memory") {
+                return Err("JavaScript ran out of memory".into());
+            }
+            return Err(msg);
         }
         serde_json::from_str(&out).map_err(|e| e.to_string())
     })
@@ -273,6 +289,21 @@ mod tests {
         assert!(err.contains("out of memory"), "unexpected err: {err}");
         // Handled rejection (.catch) must NOT fail the transaction, and VM must work after OOM.
         let ok = run(&c, "Promise.reject(new Error('ignored')).catch(() => {}); return db.query('SELECT sum(x) AS s FROM t')[0].s;", &Json::Null).unwrap();
+        assert_eq!(ok, Json::from(3));
+        // A handled rejection followed by an unhandled one must report the unhandled rejection's error.
+        let err = run(
+            &c,
+            "Promise.reject(new Error('handled_first')).catch(() => {}); Promise.reject(new Error('unhandled_second')); return 'ok';",
+            &Json::Null,
+        )
+        .unwrap_err();
+        assert!(err.contains("unhandled_second"), "expected unhandled_second, got: {err}");
+        // Both O(1)-memory and chained infinite promise loops must hit the operation budget quickly and rebuild cleanly.
+        let err = run(&c, "const loop = () => { Promise.resolve().then(loop); }; loop(); return 1;", &Json::Null).unwrap_err();
+        assert!(err.contains("budget"), "expected budget abort, got: {err}");
+        let err = run(&c, "const loop = () => Promise.resolve().then(loop); loop(); return 1;", &Json::Null).unwrap_err();
+        assert!(err.contains("budget"), "expected budget abort, got: {err}");
+        let ok = run(&c, "return db.query('SELECT sum(x) AS s FROM t')[0].s;", &Json::Null).unwrap();
         assert_eq!(ok, Json::from(3));
     }
 

@@ -266,7 +266,7 @@ fn add_realtime(ops: &[Op], graph: &mut [Vec<(usize, Edge)>]) {
         if op.txn || op.order == Order::Strict {
             let n = done.partition_point(|i| ops[*i].complete < op.invoke);
             if n > 0 {
-                for a in done[..n].iter().rev().take_while(|a| ops[**a].complete > floor[n - 1]) {
+                for a in done[..n].iter().rev().take_while(|a| ops[**a].complete >= floor[n - 1]) {
                     if *a != b && (op.txn || ops[*a].txn) {
                         graph[*a].push((b, Edge::Rt));
                     }
@@ -279,7 +279,7 @@ fn add_realtime(ops: &[Op], graph: &mut [Vec<(usize, Edge)>]) {
                     graph[*a].push((b, Edge::Rt));
                 }
             }
-            for a in by_node[&op.node].iter().filter(|a| ops[**a].complete < op.invoke) {
+            for a in by_node.get(&op.node).into_iter().flatten().filter(|a| ops[**a].complete < op.invoke) {
                 graph[*a].push((b, Edge::Rt));
             }
         }
@@ -544,5 +544,45 @@ mod tests {
             timed(6, 7, true, Order::Strict, vec![r(1, &[1])]),
         ];
         assert!(kinds(&ops).iter().any(|k| k.ends_with("-realtime")), "{:?}", kinds(&ops));
+    }
+
+    #[test]
+    fn realtime_handles_touching_instantaneous_and_zero_timestamps() {
+        // Touching timestamps: T0.complete == T1.invoke == 2, so T0 has no Rt edge to T1,
+        // yet T0 finished strictly before T2 started (2 < 5).
+        let touching = vec![
+            timed(0, 2, true, Order::Strict, vec![a(1, 1)]),
+            timed(2, 4, true, Order::Strict, vec![a(2, 2)]),
+            timed(5, 6, true, Order::Strict, vec![r(1, &[])]),
+            timed(7, 8, true, Order::Strict, vec![r(1, &[1]), r(2, &[2])]),
+        ];
+        assert_eq!(kinds(&touching), ["G-single-realtime"]);
+
+        // Instantaneous transaction (invoke == complete == 0) followed by stale read.
+        let zero_instant = vec![
+            timed(0, 0, true, Order::Strict, vec![a(1, 1)]),
+            timed(1, 2, true, Order::Strict, vec![r(1, &[])]),
+            timed(3, 4, true, Order::Strict, vec![r(1, &[1])]),
+        ];
+        assert_eq!(kinds(&zero_instant), ["G-single-realtime"]);
+    }
+
+    #[test]
+    fn unknown_query_on_unseen_node_does_not_panic() {
+        let ops = vec![
+            timed(0, 1, true, Order::Strict, vec![a(1, 1)]),
+            Op {
+                client: 7,
+                node: 99,
+                txn: false,
+                order: Order::Stale,
+                invoke: 2,
+                complete: 3,
+                status: Status::Unknown,
+                mops: vec![Mop::Read { key: 1, list: None }],
+            },
+            timed(4, 5, true, Order::Strict, vec![r(1, &[1])]),
+        ];
+        assert_eq!(check(&ops), vec![]);
     }
 }
