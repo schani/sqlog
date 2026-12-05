@@ -262,8 +262,10 @@ impl SqlNode {
     pub async fn query(&self, sql: &str, params: &[Json], min_cmd: u64) -> anyhow::Result<QueryResult> {
         self.wait_cmd(min_cmd).await;
         in_place(|| {
-            let conn = self.snapshot()?;
+            let mut conn = self.snapshot()?;
+            conn.authorizer(Some(authorize_read))?;
             let mut st = conn.prepare(sql)?;
+            anyhow::ensure!(st.readonly(), "query must be read-only");
             let columns: Vec<String> = st.column_names().map(|c| c.to_string()).collect();
             let mut q = st.query(rusqlite::params_from_iter(params.iter().map(json_to_sql)))?;
             let mut rows = Vec::new();
@@ -699,6 +701,14 @@ impl SqlNode {
             if body.len() <= MAX_EFFECT_BYTES {
                 break (fx, body, xor_pages, cmd_to);
             }
+            if isolate && doomed.values().any(|e| e != "aborted") {
+                for e in doomed.values_mut() {
+                    *e = "aborted".into();
+                }
+                self.store.discard_pending();
+                *exec = Some((open_exec(&self.name)?, base));
+                continue;
+            }
             anyhow::ensure!(!isolate, "effect for command {} is {} bytes after aborting what doesn't fit", p.cmd_next, body.len());
             limit = (cmd_to - p.cmd_next) as usize / 2;
             self.store.discard_pending();
@@ -987,7 +997,9 @@ fn run_txn(conn: &Connection, txn: &SqlTxn, fits: &mut dyn FnMut(&TxnOutcome) ->
     })();
     CLIENT_SQL.set(false);
     if conn.is_autocommit() {
-        return Ok(Ran::FrameLost(result.err().unwrap_or_else(|| "transaction rolled back by its own statement".into())));
+        return Ok(Ran::FrameLost(truncate_error(
+            result.err().unwrap_or_else(|| "transaction rolled back by its own statement".into()),
+        )));
     }
     if let Ok(o) = &result
         && !fits(o)?
@@ -1002,8 +1014,37 @@ fn run_txn(conn: &Connection, txn: &SqlTxn, fits: &mut dyn FnMut(&TxnOutcome) ->
         }
         Err(error) => {
             conn.execute_batch("ROLLBACK TO txn; RELEASE txn")?;
-            Ok(Ran::Done(TxnOutcome::Aborted { error }))
+            Ok(Ran::Done(TxnOutcome::Aborted { error: truncate_error(error) }))
         }
+    }
+}
+
+const MAX_ERROR_BYTES: usize = 1024;
+
+fn truncate_error(mut s: String) -> String {
+    if s.len() > MAX_ERROR_BYTES {
+        s.truncate(s.floor_char_boundary(MAX_ERROR_BYTES));
+        s.push_str("...");
+    }
+    s
+}
+
+/// Authorizer for read-only snapshot queries: blocks host filesystem access (`ATTACH`,
+/// `VACUUM INTO`, `load_extension`) and mutating pragmas/temp objects.
+fn authorize_read(ctx: AuthContext<'_>) -> Authorization {
+    use AuthAction::*;
+    match ctx.action {
+        Attach { .. } | Detach { .. } | Transaction { .. } | Savepoint { .. } => Authorization::Deny,
+        CreateTempIndex { .. } | CreateTempTable { .. } | CreateTempTrigger { .. } | CreateTempView { .. } => Authorization::Deny,
+        Function { function_name } if function_name.eq_ignore_ascii_case("load_extension") => Authorization::Deny,
+        Pragma { pragma_name, pragma_value: Some(_) }
+            if !["table_info", "table_xinfo", "index_list", "index_info", "foreign_key_list", "integrity_check", "quick_check"]
+                .iter()
+                .any(|p| pragma_name.eq_ignore_ascii_case(p)) =>
+        {
+            Authorization::Deny
+        }
+        _ => Authorization::Allow,
     }
 }
 
@@ -1050,20 +1091,29 @@ fn authorize(ctx: AuthContext<'_>) -> Authorization {
         Function { function_name } if ["load_extension", "total_changes"].iter().any(|f| function_name.eq_ignore_ascii_case(f)) => {
             Authorization::Deny
         }
-        CreateIndex { table_name, .. }
-        | CreateTable { table_name }
-        | CreateTrigger { table_name, .. }
+        CreateIndex { index_name, table_name } | DropIndex { index_name, table_name }
+            if internal(table_name) || internal(index_name) =>
+        {
+            Authorization::Deny
+        }
+        CreateTrigger { trigger_name, table_name } | DropTrigger { trigger_name, table_name }
+            if internal(table_name) || internal(trigger_name) =>
+        {
+            Authorization::Deny
+        }
+        CreateTable { table_name }
+        | CreateView { view_name: table_name }
         | Delete { table_name }
-        | DropIndex { table_name, .. }
         | DropTable { table_name }
         | DropTempIndex { table_name, .. }
         | DropTempTable { table_name }
         | DropTempTrigger { table_name, .. }
-        | DropTrigger { table_name, .. }
+        | DropView { view_name: table_name }
         | Insert { table_name }
         | Update { table_name, .. }
         | AlterTable { table_name, .. }
         | Analyze { table_name }
+        | Reindex { index_name: table_name }
         | CreateVtable { table_name, .. }
         | DropVtable { table_name, .. }
             if internal(table_name) =>
