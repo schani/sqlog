@@ -279,3 +279,246 @@ pub fn rt() -> &'static tokio::runtime::Runtime {
             .expect("build tokio runtime")
     })
 }
+
+/// Isolated multi-threaded Tokio runtime for tests that spawn `SqlNode` / `Node` background loops.
+pub fn local_rt() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("build local tokio runtime")
+}
+
+// --- In-memory mock S2 REST server with full `trim()` and CAS support ---
+
+#[derive(Default)]
+pub struct MockS2State {
+    streams: Mutex<std::collections::HashMap<String, MockStream>>,
+    notify: tokio::sync::Notify,
+}
+
+#[derive(Default)]
+struct MockStream {
+    records: Vec<MockRecord>,
+    trim_point: u64,
+}
+
+struct MockRecord {
+    seq_num: u64,
+    body: String,
+    headers: Vec<(String, String)>,
+}
+
+impl MockS2State {
+    pub fn trim_point(&self, stream: &str) -> u64 {
+        self.streams.lock().unwrap().get(stream).map_or(0, |s| s.trim_point)
+    }
+
+    pub fn len(&self, stream: &str) -> u64 {
+        self.streams.lock().unwrap().get(stream).map_or(0, |s| s.records.len() as u64)
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct CreateStreamReq {
+    stream: String,
+}
+
+#[derive(serde::Deserialize)]
+struct AppendReq {
+    records: Vec<AppendRec>,
+    match_seq_num: Option<u64>,
+}
+
+#[derive(serde::Deserialize)]
+struct AppendRec {
+    body: String,
+    #[serde(default)]
+    headers: Vec<(String, String)>,
+}
+
+#[derive(serde::Deserialize)]
+struct ReadQuery {
+    seq_num: u64,
+    #[serde(default = "default_count")]
+    count: usize,
+    #[serde(default)]
+    wait: u64,
+}
+
+fn default_count() -> usize {
+    1000
+}
+
+async fn s2_create_stream(
+    axum::extract::State(st): axum::extract::State<Arc<MockS2State>>,
+    axum::Json(req): axum::Json<CreateStreamReq>,
+) -> axum::http::StatusCode {
+    let mut map = st.streams.lock().unwrap();
+    if let std::collections::hash_map::Entry::Vacant(e) = map.entry(req.stream) {
+        e.insert(MockStream::default());
+        axum::http::StatusCode::CREATED
+    } else {
+        axum::http::StatusCode::CONFLICT
+    }
+}
+
+async fn s2_patch_stream() -> axum::http::StatusCode {
+    axum::http::StatusCode::OK
+}
+
+async fn s2_append(
+    axum::extract::State(st): axum::extract::State<Arc<MockS2State>>,
+    axum::extract::Path(stream): axum::extract::Path<String>,
+    axum::Json(req): axum::Json<AppendReq>,
+) -> (axum::http::StatusCode, axum::Json<serde_json::Value>) {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD as B64;
+
+    let mut map = st.streams.lock().unwrap();
+    let s = map.entry(stream).or_default();
+    let tail = s.records.len() as u64;
+    if let Some(exp) = req.match_seq_num
+        && exp != tail
+    {
+        return (
+            axum::http::StatusCode::PRECONDITION_FAILED,
+            axum::Json(serde_json::json!({ "seq_num_mismatch": tail })),
+        );
+    }
+    let start = tail;
+    for rec in req.records {
+        let seq = s.records.len() as u64;
+        if let [(k, v)] = rec.headers.as_slice()
+            && k.is_empty()
+            && B64.decode(v).ok().as_deref() == Some(b"trim")
+            && let Ok(bytes) = B64.decode(&rec.body)
+            && bytes.len() == 8
+        {
+            let target = u64::from_be_bytes(bytes.try_into().unwrap());
+            s.trim_point = s.trim_point.max(target.min(seq + 1));
+        }
+        s.records.push(MockRecord { seq_num: seq, body: rec.body, headers: rec.headers });
+    }
+    drop(map);
+    st.notify.notify_waiters();
+    (axum::http::StatusCode::OK, axum::Json(serde_json::json!({ "start": { "seq_num": start } })))
+}
+
+async fn s2_read(
+    axum::extract::State(st): axum::extract::State<Arc<MockS2State>>,
+    axum::extract::Path(stream): axum::extract::Path<String>,
+    axum::extract::Query(q): axum::extract::Query<ReadQuery>,
+) -> (axum::http::StatusCode, axum::Json<serde_json::Value>) {
+    let wait_dur = Duration::from_secs(q.wait).min(Duration::from_millis(200));
+    let deadline = tokio::time::Instant::now() + wait_dur;
+    loop {
+        let notified = st.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let batch: Vec<serde_json::Value> = {
+            let map = st.streams.lock().unwrap();
+            let Some(s) = map.get(&stream) else {
+                return (axum::http::StatusCode::NOT_FOUND, axum::Json(serde_json::json!({ "error": "no such stream" })));
+            };
+            let from = q.seq_num.max(s.trim_point) as usize;
+            s.records
+                .iter()
+                .skip(from)
+                .take(q.count)
+                .map(|r| serde_json::json!({ "seq_num": r.seq_num, "body": r.body, "headers": r.headers }))
+                .collect()
+        };
+        if !batch.is_empty() {
+            return (axum::http::StatusCode::OK, axum::Json(serde_json::json!({ "records": batch })));
+        }
+        if wait_dur.is_zero() || tokio::time::timeout_at(deadline, notified).await.is_err() {
+            return (axum::http::StatusCode::RANGE_NOT_SATISFIABLE, axum::Json(serde_json::json!({})));
+        }
+    }
+}
+
+pub async fn start_mock_s2() -> (SocketAddr, Arc<MockS2State>, AbortHandle) {
+    let state = Arc::new(MockS2State::default());
+    let app = axum::Router::new()
+        .route("/v1/streams", axum::routing::post(s2_create_stream))
+        .route("/v1/streams/{stream}", axum::routing::patch(s2_patch_stream))
+        .route("/v1/streams/{stream}/records", axum::routing::post(s2_append).get(s2_read))
+        .with_state(state.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    })
+    .abort_handle();
+    (addr, state, handle)
+}
+
+/// Waits until every `SqlNode` has caught up to the exact tail of `(cmd, fx)` and all three
+/// streams `(cmd, fx, snap)` have stopped growing (so async snapshot announcements and `cmd`
+/// trim records that update `_sqlog_meta.cmd_next` have settled before comparing `digest()`).
+pub async fn wait_sql_quiesced(
+    nodes: &[Arc<sqlog::sql::node::SqlNode>],
+    s2: &MockS2State,
+    cmd: &str,
+    fx: &str,
+    snap: &str,
+    timeout: Duration,
+) {
+    let at_tail = |n: &Arc<sqlog::sql::node::SqlNode>| {
+        let p = n.progress();
+        p.cmd_next == s2.len(cmd) && p.fx_next == s2.len(fx)
+    };
+    let deadline = tokio::time::Instant::now() + timeout;
+    while tokio::time::Instant::now() < deadline {
+        if !nodes.iter().all(at_tail) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            continue;
+        }
+        let tails = (s2.len(cmd), s2.len(fx), s2.len(snap));
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        if tails == (s2.len(cmd), s2.len(fx), s2.len(snap)) && nodes.iter().all(at_tail) {
+            return;
+        }
+    }
+    let prog: Vec<_> = nodes.iter().map(|n| n.progress()).collect();
+    panic!(
+        "nodes did not reach quiescent tail: progress={prog:?}, streams=({cmd}:{}, {fx}:{}, {snap}:{})",
+        s2.len(cmd),
+        s2.len(fx),
+        s2.len(snap),
+    );
+}
+
+/// Executes a read-only `SELECT 1` barrier transaction on `node`, retrying if `node` was behind
+/// a trim point and `restore()` jumped past the barrier's own effect (`outcome lost`).
+pub async fn exec_sql_barrier(
+    node: &sqlog::sql::node::SqlNode,
+    timeout: Duration,
+) -> sqlog::sql::node::TxnResult {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(!rem.is_zero(), "sql barrier timed out");
+        let res = tokio::time::timeout(
+            rem,
+            node.execute(sqlog::sql::model::SqlTxn {
+                stmts: vec![sqlog::sql::model::Stmt { sql: "SELECT 1".into(), params: vec![] }],
+                ..Default::default()
+            }),
+        )
+        .await
+        .expect("sql barrier timed out");
+        match res {
+            Ok(r) => return r,
+            Err(e) if format!("{e:#}").contains("outcome lost") => {
+                // `node` just restored from a snapshot that already included this barrier; retry
+                // now that `node` is caught up.
+                continue;
+            }
+            Err(e) => panic!("sql barrier failed: {e:#}"),
+        }
+    }
+}
+
+

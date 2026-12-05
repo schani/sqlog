@@ -38,6 +38,13 @@ pub struct PageStore {
     inner: Mutex<Inner>,
 }
 
+#[derive(Clone, Copy)]
+enum View {
+    Exec,
+    Pin(u64),
+    Latest,
+}
+
 impl Inner {
     fn page_at(&self, pgno: u32, v: u64) -> Option<&Page> {
         let vs = self.versions.get(&pgno)?;
@@ -50,24 +57,25 @@ impl Inner {
         self.sizes[i - 1].1
     }
 
-    /// `None` is the executor's view: pending overlay over the latest version.
-    fn page(&self, pgno: u32, view: Option<u64>) -> Option<&Page> {
+    fn page(&self, pgno: u32, view: View) -> Option<&Page> {
         match view {
-            None => self.pending.get(&pgno).or_else(|| {
+            View::Exec => self.pending.get(&pgno).or_else(|| {
                 if self.pending_min_size.is_some_and(|m| pgno > m) {
                     None
                 } else {
                     self.page_at(pgno, self.latest)
                 }
             }),
-            Some(v) => self.page_at(pgno, v),
+            View::Pin(v) => self.page_at(pgno, v),
+            View::Latest => self.page_at(pgno, self.latest),
         }
     }
 
-    fn size(&self, view: Option<u64>) -> u32 {
+    fn size(&self, view: View) -> u32 {
         match view {
-            None => self.pending_size.unwrap_or_else(|| self.size_at(self.latest)),
-            Some(v) => self.size_at(v),
+            View::Exec => self.pending_size.unwrap_or_else(|| self.size_at(self.latest)),
+            View::Pin(v) => self.size_at(v),
+            View::Latest => self.size_at(self.latest),
         }
     }
 }
@@ -112,7 +120,7 @@ impl PageStore {
 
     /// Reads `out.len()` bytes at `offset`. Returns false if the read extends past the end
     /// of the database; missing bytes are zero.
-    fn read(&self, view: Option<u64>, offset: usize, out: &mut [u8]) -> bool {
+    fn read(&self, view: View, offset: usize, out: &mut [u8]) -> bool {
         let s = self.inner.lock().unwrap();
         let size_bytes = s.size(view) as usize * PAGE_SIZE;
         let mut pos = 0;
@@ -132,7 +140,7 @@ impl PageStore {
 
     fn write(&self, offset: usize, data: &[u8]) {
         let mut s = self.inner.lock().unwrap();
-        let mut size = s.size(None);
+        let mut size = s.size(View::Exec);
         let mut pos = 0;
         while pos < data.len() {
             let at = offset + pos;
@@ -142,7 +150,7 @@ impl PageStore {
             let mut page = if within == 0 && n == PAGE_SIZE {
                 vec![0; PAGE_SIZE]
             } else {
-                s.page(pgno, None).map(|p| p.to_vec()).unwrap_or_else(|| vec![0; PAGE_SIZE])
+                s.page(pgno, View::Exec).map(|p| p.to_vec()).unwrap_or_else(|| vec![0; PAGE_SIZE])
             };
             page[within..within + n].copy_from_slice(&data[pos..pos + n]);
             s.pending.insert(pgno, page.into());
@@ -160,7 +168,7 @@ impl PageStore {
         s.pending_size = Some(pages);
     }
 
-    fn file_size(&self, view: Option<u64>) -> u64 {
+    fn file_size(&self, view: View) -> u64 {
         self.inner.lock().unwrap().size(view) as u64 * PAGE_SIZE as u64
     }
 
@@ -184,7 +192,7 @@ impl PageStore {
     /// The executor's uncommitted pages, sorted, and the resulting database size.
     pub fn pending(&self) -> (Vec<(u32, Page)>, u32) {
         let s = self.inner.lock().unwrap();
-        let size = s.size(None);
+        let size = s.size(View::Exec);
         let mut pages: Vec<_> = s.pending.iter().map(|(&p, d)| (p, d.clone())).collect();
         // If the overlay truncated below `size` and later regrew sparsely without rewriting
         // an intermediate page that existed in `latest`, include a zero page so followers
@@ -433,8 +441,14 @@ unsafe fn store<'a>(f: &File) -> &'a PageStore {
     unsafe { &*f.store }
 }
 
-fn view(f: &File) -> Option<u64> {
-    if f.exec { None } else { Some(f.pin.unwrap_or_else(|| unsafe { store(f) }.latest())) }
+fn view(f: &File) -> View {
+    if f.exec {
+        View::Exec
+    } else if let Some(v) = f.pin {
+        View::Pin(v)
+    } else {
+        View::Latest
+    }
 }
 
 unsafe extern "C" fn x_close(f: *mut ffi::sqlite3_file) -> c_int {
@@ -617,5 +631,34 @@ mod tests {
         // Pages 3 and 4 must be all zeros, not pre-truncate data.
         assert_eq!(primary.capture()[2].as_ref(), &[0u8; PAGE_SIZE]);
         assert_eq!(primary.capture()[3].as_ref(), &[0u8; PAGE_SIZE]);
+    }
+
+    #[test]
+    fn concurrent_unpinned_reads_and_installs_do_not_panic() {
+        let store = PageStore::new();
+        register_store("t_concurrent_unpinned", store.clone());
+        let w = exec("t_concurrent_unpinned");
+        w.execute_batch("CREATE TABLE t(x INTEGER); INSERT INTO t VALUES (0);").unwrap();
+        store.commit_pending();
+
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer_done = done.clone();
+        let writer_store = store.clone();
+        let writer = std::thread::spawn(move || {
+            for i in 1..=2000i64 {
+                w.execute("UPDATE t SET x = ?1", [i]).unwrap();
+                writer_store.commit_pending();
+            }
+            writer_done.store(true, std::sync::atomic::Ordering::Release);
+        });
+
+        let mut reads = 0u64;
+        while !done.load(std::sync::atomic::Ordering::Acquire) || reads < 50 {
+            let r = snap("t_concurrent_unpinned");
+            let v: i64 = r.query_row("SELECT x FROM t", [], |row| row.get(0)).unwrap();
+            assert!((0..=2000).contains(&v));
+            reads += 1;
+        }
+        writer.join().unwrap();
     }
 }

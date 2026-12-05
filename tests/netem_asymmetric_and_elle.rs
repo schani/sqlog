@@ -6,12 +6,6 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
-use axum::routing::{patch, post};
-use axum::{Json, Router};
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as B64;
 use futures::TryStreamExt;
 use hegel::TestCase;
 use hegel::generators as gs;
@@ -28,11 +22,13 @@ use sqlog::sql::model::{SqlTxn, Stmt, TxnOutcome};
 use sqlog::sql::node::{Logs, SqlConfig, SqlNode};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::Notify;
 use tokio::task::AbortHandle;
-use tokio::time::{Instant, sleep, timeout, timeout_at};
+use tokio::time::{Instant, sleep, timeout};
 
-use common::{NetEmControls, NetEmProfile, NetEmProxy, rt, start_s3mem};
+use common::{
+    NetEmControls, NetEmProfile, NetEmProxy, exec_sql_barrier, local_rt, rt, start_mock_s2, start_s3mem,
+    wait_sql_quiesced,
+};
 
 // =========================================================================
 // 1. Legitimate HTTP/1.1 & XML edge cases for S3Client over NetEm
@@ -362,162 +358,8 @@ fn s3log_asymmetric_per_node_netem_and_late_puts(tc: TestCase) {
 }
 
 // =========================================================================
-// 3. Mock S2 REST server + Asymmetric Per-Node NetEm + Elle Strict Serializability on SqlNode
+// 3. Asymmetric Per-Node NetEm + Elle Strict Serializability on SqlNode
 // =========================================================================
-
-#[derive(Clone)]
-struct MockRecord {
-    seq_num: u64,
-    body: String,
-    headers: Vec<(String, String)>,
-}
-
-#[derive(Default)]
-struct MockStream {
-    records: Vec<MockRecord>,
-    trim_point: u64,
-}
-
-#[derive(Default)]
-struct MockS2State {
-    streams: Mutex<HashMap<String, MockStream>>,
-    notify: Notify,
-}
-
-#[derive(Deserialize)]
-struct CreateStreamReq {
-    stream: String,
-}
-
-#[derive(Deserialize)]
-struct AppendRecordReq {
-    body: String,
-    #[serde(default)]
-    headers: Vec<(String, String)>,
-}
-
-#[derive(Deserialize)]
-struct AppendReq {
-    records: Vec<AppendRecordReq>,
-    match_seq_num: Option<u64>,
-}
-
-#[derive(Deserialize)]
-struct ReadQuery {
-    seq_num: u64,
-    #[serde(default = "default_count")]
-    count: usize,
-    #[serde(default)]
-    wait: u64,
-}
-
-fn default_count() -> usize {
-    1000
-}
-
-async fn s2_create_stream(State(st): State<Arc<MockS2State>>, Json(req): Json<CreateStreamReq>) -> StatusCode {
-    let mut map = st.streams.lock().unwrap();
-    match map.entry(req.stream) {
-        std::collections::hash_map::Entry::Vacant(e) => {
-            e.insert(MockStream::default());
-            StatusCode::CREATED
-        }
-        std::collections::hash_map::Entry::Occupied(_) => StatusCode::CONFLICT,
-    }
-}
-
-async fn s2_patch_stream() -> StatusCode {
-    StatusCode::OK
-}
-
-async fn s2_append(
-    State(st): State<Arc<MockS2State>>,
-    Path(stream): Path<String>,
-    Json(req): Json<AppendReq>,
-) -> (StatusCode, Json<JsonVal>) {
-    let mut map = st.streams.lock().unwrap();
-    let s = map.entry(stream).or_default();
-    let tail = s.records.len() as u64;
-    if let Some(exp) = req.match_seq_num
-        && exp != tail
-    {
-        return (StatusCode::PRECONDITION_FAILED, Json(json!({ "seq_num_mismatch": tail })));
-    }
-    let start = tail;
-    for rec in req.records {
-        let seq = s.records.len() as u64;
-        if let [(k, v)] = rec.headers.as_slice()
-            && k.is_empty()
-            && B64.decode(v).ok().as_deref() == Some(b"trim")
-            && let Ok(bytes) = B64.decode(&rec.body)
-            && bytes.len() == 8
-        {
-            let target = u64::from_be_bytes(bytes.try_into().unwrap());
-            s.trim_point = s.trim_point.max(target.min(seq + 1));
-        }
-        s.records.push(MockRecord { seq_num: seq, body: rec.body, headers: rec.headers });
-    }
-    drop(map);
-    st.notify.notify_waiters();
-    (StatusCode::OK, Json(json!({ "start": { "seq_num": start } })))
-}
-
-async fn s2_read(
-    State(st): State<Arc<MockS2State>>,
-    Path(stream): Path<String>,
-    Query(q): Query<ReadQuery>,
-) -> (StatusCode, Json<JsonVal>) {
-    let wait_dur = Duration::from_secs(q.wait).min(Duration::from_millis(200));
-    let deadline = Instant::now() + wait_dur;
-    loop {
-        let notified = st.notify.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-        let batch: Vec<JsonVal> = {
-            let map = st.streams.lock().unwrap();
-            let Some(s) = map.get(&stream) else {
-                return (StatusCode::NOT_FOUND, Json(json!({ "error": "no such stream" })));
-            };
-            let from = q.seq_num.max(s.trim_point) as usize;
-            s.records
-                .iter()
-                .skip(from)
-                .take(q.count)
-                .map(|r| json!({ "seq_num": r.seq_num, "body": r.body, "headers": r.headers }))
-                .collect()
-        };
-        if !batch.is_empty() {
-            return (StatusCode::OK, Json(json!({ "records": batch })));
-        }
-        if wait_dur.is_zero() || timeout_at(deadline, notified).await.is_err() {
-            return (StatusCode::RANGE_NOT_SATISFIABLE, Json(json!({})));
-        }
-    }
-}
-
-async fn start_mock_s2() -> (SocketAddr, AbortHandle) {
-    let state = Arc::new(MockS2State::default());
-    let app = Router::new()
-        .route("/v1/streams", post(s2_create_stream))
-        .route("/v1/streams/{stream}", patch(s2_patch_stream))
-        .route("/v1/streams/{stream}/records", post(s2_append).get(s2_read))
-        .with_state(state);
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let handle = tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    })
-    .abort_handle();
-    (addr, handle)
-}
-
-fn local_rt() -> tokio::runtime::Runtime {
-    tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .expect("build local tokio runtime")
-}
 
 #[hegel::test(test_cases = 8)]
 fn sql_asymmetric_netem_elle_strict_serializability(tc: TestCase) {
@@ -571,7 +413,7 @@ fn sql_asymmetric_netem_elle_strict_serializability(tc: TestCase) {
 
     let rt = local_rt();
     rt.block_on(async {
-        let (s2_addr, s2_task) = start_mock_s2().await;
+        let (s2_addr, s2_state, s2_task) = start_mock_s2().await;
 
         // 4 independent per-node NetEm proxies!
         let p0_ctrl = NetEmControls::clean();
@@ -868,13 +710,7 @@ fn sql_asymmetric_netem_elle_strict_serializability(tc: TestCase) {
         }
 
         // Barrier commit + final strict read of ALL keys so Elle sees every committed/unknown write!
-        let barrier = writer
-            .execute(SqlTxn {
-                stmts: vec![Stmt { sql: "SELECT 1".into(), params: vec![] }],
-                ..Default::default()
-            })
-            .await
-            .expect("elle final barrier");
+        let barrier = exec_sql_barrier(&writer, Duration::from_secs(10)).await;
         assert!(matches!(barrier.outcome, TxnOutcome::Committed { .. }));
 
         // Late-joining reader after potential snapshots/trimming!
@@ -893,10 +729,7 @@ fn sql_asymmetric_netem_elle_strict_serializability(tc: TestCase) {
             .await
             .unwrap_or_else(|_| panic!("elle node {i} stalled at {:?}", n.progress()));
         }
-        let max_fx = all.iter().map(|n| n.progress().fx_next).max().unwrap();
-        for n in &all {
-            timeout(Duration::from_secs(5), n.wait_fx(max_fx)).await.expect("final fx sync");
-        }
+        wait_sql_quiesced(&all, &s2_state, "elle-cmd", "elle-fx", "elle-snap", Duration::from_secs(10)).await;
 
         // Final strict read of all keys on `late_reader`!
         let invoke = clock.fetch_add(1, Relaxed);
@@ -963,7 +796,7 @@ fn bench_distributed_control_and_data_planes_under_netem(tc: TestCase) {
 
     let rt = local_rt();
     rt.block_on(async {
-        let (s2_addr, s2_task) = start_mock_s2().await;
+        let (s2_addr, _s2_state, s2_task) = start_mock_s2().await;
         let data_ctrl = NetEmControls::clean();
         let data_proxy = NetEmProxy::start(s2_addr, data_ctrl.clone()).await;
         let s2_base = format!("{}/v1", data_proxy.http_endpoint());

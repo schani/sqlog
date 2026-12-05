@@ -538,7 +538,22 @@ impl SqlNode {
             assert_eq!(vfs::digest(&pages), m.digest, "snapshot of version {} doesn't match its digest", m.version);
             let pages = pages.into_iter().enumerate().map(|(i, p)| (i as u32 + 1, p)).collect();
             self.store.install_at(m.version, pages, m.db_pages);
-            self.waiters.lock().unwrap().clear();
+            // Drop waiters whose batches are already covered by this snapshot (their outcomes
+            // were skipped), while keeping waiters for newer batches whose effects arrive later.
+            if !self.waiters.lock().unwrap().is_empty() {
+                let applied = in_place(|| -> anyhow::Result<u64> {
+                    let conn = self.snapshot()?;
+                    let last: Option<i64> = conn
+                        .query_row("SELECT batch_no FROM _sqlog_writers WHERE writer = ?1", [self.id as i64], |r| r.get(0))
+                        .optional()?;
+                    Ok(last.map_or(0, |n| n as u64))
+                });
+                let mut waiters = self.waiters.lock().unwrap();
+                match applied {
+                    Ok(last) => waiters.retain(|&batch_no, _| batch_no > last),
+                    Err(_) => waiters.clear(),
+                }
+            }
             self.progress.send_replace(Progress { fx_next: m.version, cmd_next: m.cmd_next });
             self.stats.restores.fetch_add(1, Relaxed);
             *self.snapshots.lock().unwrap() = vec![m];

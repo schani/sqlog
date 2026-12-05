@@ -1,20 +1,11 @@
 mod common;
 
-use std::collections::HashMap;
-use std::net::SocketAddr;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
-use axum::routing::{patch, post};
-use axum::{Json, Router};
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as B64;
 use hegel::TestCase;
 use hegel::generators as gs;
-use serde::Deserialize;
 use serde_json::{Value as JsonVal, json};
 use sqlog::log::{Log, MemLog};
 use sqlog::node::{AppendMode, Node, NodeConfig};
@@ -23,185 +14,12 @@ use sqlog::sql::model::{SqlTxn, Stmt, TxnOutcome};
 use sqlog::sql::node::{Logs, SqlConfig, SqlNode};
 use sqlog::state::{Proc, Value};
 use tokio::net::TcpListener;
-use tokio::sync::Notify;
 use tokio::task::AbortHandle;
-use tokio::time::{Instant, sleep, timeout_at};
+use tokio::time::sleep;
 
-use common::{NetEmControls, NetEmProfile, NetEmProxy};
-
-// --- Minimal in-memory S2 REST server matching `src/s2.rs` ---
-
-#[derive(Clone)]
-struct MockRecord {
-    seq_num: u64,
-    body: String,
-    headers: Vec<(String, String)>,
-}
-
-#[derive(Default)]
-struct MockStream {
-    records: Vec<MockRecord>,
-    trim_point: u64,
-}
-
-#[derive(Default)]
-struct MockS2State {
-    streams: Mutex<HashMap<String, MockStream>>,
-    notify: Notify,
-}
-
-#[derive(Deserialize)]
-struct CreateStreamReq {
-    stream: String,
-}
-
-#[derive(Deserialize)]
-struct AppendRecordReq {
-    body: String,
-    #[serde(default)]
-    headers: Vec<(String, String)>,
-}
-
-#[derive(Deserialize)]
-struct AppendReq {
-    records: Vec<AppendRecordReq>,
-    match_seq_num: Option<u64>,
-}
-
-#[derive(Deserialize)]
-struct ReadQuery {
-    seq_num: u64,
-    #[serde(default = "default_count")]
-    count: usize,
-    #[serde(default)]
-    wait: u64,
-}
-
-fn default_count() -> usize {
-    1000
-}
-
-async fn s2_create_stream(
-    State(st): State<Arc<MockS2State>>,
-    Json(req): Json<CreateStreamReq>,
-) -> StatusCode {
-    let mut map = st.streams.lock().unwrap();
-    match map.entry(req.stream) {
-        std::collections::hash_map::Entry::Vacant(e) => {
-            e.insert(MockStream::default());
-            StatusCode::CREATED
-        }
-        std::collections::hash_map::Entry::Occupied(_) => StatusCode::CONFLICT,
-    }
-}
-
-async fn s2_patch_stream() -> StatusCode {
-    StatusCode::OK
-}
-
-async fn s2_append(
-    State(st): State<Arc<MockS2State>>,
-    Path(stream): Path<String>,
-    Json(req): Json<AppendReq>,
-) -> (StatusCode, Json<JsonVal>) {
-    let mut map = st.streams.lock().unwrap();
-    let s = map.entry(stream).or_default();
-    let tail = s.records.len() as u64;
-    if let Some(exp) = req.match_seq_num
-        && exp != tail
-    {
-        return (
-            StatusCode::PRECONDITION_FAILED,
-            Json(json!({ "seq_num_mismatch": tail })),
-        );
-    }
-    let start = tail;
-    for rec in req.records {
-        let seq = s.records.len() as u64;
-        // Detect trim command record: headers == [["", base64("trim")]]
-        if let [(k, v)] = rec.headers.as_slice()
-            && k.is_empty()
-            && B64.decode(v).ok().as_deref() == Some(b"trim")
-            && let Ok(bytes) = B64.decode(&rec.body)
-            && bytes.len() == 8
-        {
-            let target = u64::from_be_bytes(bytes.try_into().unwrap());
-            s.trim_point = s.trim_point.max(target.min(seq + 1));
-        }
-        s.records.push(MockRecord {
-            seq_num: seq,
-            body: rec.body,
-            headers: rec.headers,
-        });
-    }
-    drop(map);
-    st.notify.notify_waiters();
-    (StatusCode::OK, Json(json!({ "start": { "seq_num": start } })))
-}
-
-async fn s2_read(
-    State(st): State<Arc<MockS2State>>,
-    Path(stream): Path<String>,
-    Query(q): Query<ReadQuery>,
-) -> (StatusCode, Json<JsonVal>) {
-    // Cap long-poll wait in tests to 250ms so partitions/shutdowns stay responsive.
-    let wait_dur = Duration::from_secs(q.wait).min(Duration::from_millis(250));
-    let deadline = Instant::now() + wait_dur;
-    loop {
-        let notified = st.notify.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-        let batch: Vec<JsonVal> = {
-            let map = st.streams.lock().unwrap();
-            let Some(s) = map.get(&stream) else {
-                return (StatusCode::NOT_FOUND, Json(json!({ "error": "no such stream" })));
-            };
-            let from = q.seq_num.max(s.trim_point) as usize;
-            s.records
-                .iter()
-                .skip(from)
-                .take(q.count)
-                .map(|r| {
-                    json!({
-                        "seq_num": r.seq_num,
-                        "body": r.body,
-                        "headers": r.headers,
-                    })
-                })
-                .collect()
-        };
-        if !batch.is_empty() {
-            return (StatusCode::OK, Json(json!({ "records": batch })));
-        }
-        if wait_dur.is_zero() || timeout_at(deadline, notified).await.is_err() {
-            return (StatusCode::RANGE_NOT_SATISFIABLE, Json(json!({})));
-        }
-    }
-}
-
-async fn start_mock_s2() -> (SocketAddr, AbortHandle) {
-    let state = Arc::new(MockS2State::default());
-    let app = Router::new()
-        .route("/v1/streams", post(s2_create_stream))
-        .route("/v1/streams/{stream}", patch(s2_patch_stream))
-        .route("/v1/streams/{stream}/records", post(s2_append).get(s2_read))
-        .with_state(state);
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let handle = tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    })
-    .abort_handle();
-    (addr, handle)
-}
-
-fn local_rt() -> tokio::runtime::Runtime {
-    tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .expect("build local tokio runtime")
-}
+use common::{
+    MockS2State, NetEmControls, NetEmProfile, NetEmProxy, exec_sql_barrier, local_rt, start_mock_s2, wait_sql_quiesced,
+};
 
 #[hegel::test(test_cases = 16)]
 fn s2log_kv_nodes_under_netem(tc: TestCase) {
@@ -233,7 +51,7 @@ fn s2log_kv_nodes_under_netem(tc: TestCase) {
 
     let rt = local_rt();
     rt.block_on(async {
-        let (s2_addr, s2_task) = start_mock_s2().await;
+        let (s2_addr, _s2_state, s2_task) = start_mock_s2().await;
         let controls = NetEmControls::clean();
         let proxy = NetEmProxy::start(s2_addr, controls.clone()).await;
         let base = format!("{}/v1", proxy.http_endpoint());
@@ -384,7 +202,7 @@ fn s2log_sql_nodes_with_snapshots_under_netem(tc: TestCase) {
 
     let rt = local_rt();
     rt.block_on(async {
-        let (s2_addr, s2_task) = start_mock_s2().await;
+        let (s2_addr, s2_state, s2_task) = start_mock_s2().await;
         let controls = NetEmControls::clean();
         let proxy = NetEmProxy::start(s2_addr, controls.clone()).await;
         let base = format!("{}/v1", proxy.http_endpoint());
@@ -500,13 +318,7 @@ fn s2log_sql_nodes_with_snapshots_under_netem(tc: TestCase) {
 
         // Heal network and execute a barrier no-op transaction.
         controls.heal();
-        let barrier = writer
-            .execute(SqlTxn {
-                stmts: vec![Stmt { sql: "SELECT 1".into(), params: vec![] }],
-                ..Default::default()
-            })
-            .await
-            .expect("sql barrier after heal");
+        let barrier = exec_sql_barrier(&writer, Duration::from_secs(10)).await;
         assert!(matches!(barrier.outcome, TxnOutcome::Committed { .. }));
 
         // Also start a late-joining reader AFTER trimming/snapshots to verify restore over S2Log!
@@ -531,13 +343,9 @@ fn s2log_sql_nodes_with_snapshots_under_netem(tc: TestCase) {
             .await
             .unwrap_or_else(|_| panic!("sql node {i} failed to catch up to fx {target_fx} (at {:?})", n.progress()));
         }
-        // Let any in-flight snapshot announcements settle so all nodes reach the exact same fx_next.
-        let max_fx = all_nodes.iter().map(|n| n.progress().fx_next).max().unwrap();
-        for n in &all_nodes {
-            tokio::time::timeout(Duration::from_secs(5), n.wait_fx(max_fx))
-                .await
-                .expect("final fx sync");
-        }
+        // Wait until async snapshot announcements and cmd trim records settle so every node
+        // is at the exact same quiescent (cmd_next, fx_next) before comparing digests.
+        wait_sql_quiesced(&all_nodes, &s2_state, "sql-cmd", "sql-fx", "sql-snap", Duration::from_secs(10)).await;
 
         let want_digest = reader.digest();
         for (i, n) in all_nodes.iter().enumerate() {
@@ -752,6 +560,7 @@ fn http_kv_and_sql_servers_under_netem(tc: TestCase) {
 
 struct SqlChaosEnv {
     rt: tokio::runtime::Runtime,
+    s2_state: Arc<MockS2State>,
     s2_task: AbortHandle,
     proxy: NetEmProxy,
     controls: NetEmControls,
@@ -767,8 +576,8 @@ struct SqlChaosEnv {
 impl SqlChaosEnv {
     fn new() -> Self {
         let rt = local_rt();
-        let (s2_task, proxy, controls, base, producers, writer, reader, last_cmd) = rt.block_on(async {
-            let (s2_addr, s2_task) = start_mock_s2().await;
+        let (s2_state, s2_task, proxy, controls, base, producers, writer, reader, last_cmd) = rt.block_on(async {
+            let (s2_addr, s2_state, s2_task) = start_mock_s2().await;
             let controls = NetEmControls::clean();
             let proxy = NetEmProxy::start(s2_addr, controls.clone()).await;
             let base = format!("{}/v1", proxy.http_endpoint());
@@ -817,11 +626,12 @@ impl SqlChaosEnv {
             assert!(matches!(init.outcome, TxnOutcome::Committed { .. }));
             reader.wait_cmd(init.cmd_seq + 1).await;
 
-            (s2_task, proxy, controls, base, vec![p0, p1], writer, reader, init.cmd_seq + 1)
+            (s2_state, s2_task, proxy, controls, base, vec![p0, p1], writer, reader, init.cmd_seq + 1)
         });
 
         Self {
             rt,
+            s2_state,
             s2_task,
             proxy,
             controls,
@@ -857,16 +667,7 @@ impl SqlChaosEnv {
             .collect();
 
         self.rt.block_on(async {
-            let barrier = tokio::time::timeout(
-                Duration::from_secs(10),
-                self.writer.execute(SqlTxn {
-                    stmts: vec![Stmt { sql: "SELECT 1".into(), params: vec![] }],
-                    ..Default::default()
-                }),
-            )
-            .await
-            .expect("sql chaos final barrier timed out")
-            .expect("sql chaos final barrier failed");
+            let barrier = exec_sql_barrier(&self.writer, Duration::from_secs(10)).await;
             assert!(matches!(barrier.outcome, TxnOutcome::Committed { .. }));
 
             let target_fx = barrier.fx_seq + 1;
@@ -878,12 +679,7 @@ impl SqlChaosEnv {
                 .await
                 .unwrap_or_else(|_| panic!("sql chaos node {i} stalled at {:?} (want fx {target_fx})", n.progress()));
             }
-            let max_fx = all_nodes.iter().map(|n| n.progress().fx_next).max().unwrap();
-            for n in &all_nodes {
-                tokio::time::timeout(Duration::from_secs(5), n.wait_fx(max_fx))
-                    .await
-                    .expect("final sql chaos fx sync");
-            }
+            wait_sql_quiesced(&all_nodes, &self.s2_state, "chaos-cmd", "chaos-fx", "chaos-snap", Duration::from_secs(10)).await;
 
             let want_digest = self.reader.digest();
             for (i, n) in all_nodes.iter().enumerate() {

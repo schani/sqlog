@@ -97,13 +97,22 @@ impl S3Client {
     }
 
     /// Sends a request on an idle connection or a new one, and reads the response.
+    /// If a read-only GET fails on a reused idle connection (e.g. the server closed it
+    /// right as we wrote to it), dials one fresh connection and retries once.
     async fn send(&self, method: &str, key: &str, query: &[(&str, &str)], cond: Cond<'_>, body: &[u8]) -> anyhow::Result<Response> {
         let exchange = async {
-            let mut conn = match self.take_idle() {
-                Some(conn) => conn,
-                None => self.dial().await?,
+            let (mut conn, reused) = match self.take_idle() {
+                Some(conn) => (conn, true),
+                None => (self.dial().await?, false),
             };
-            let (r, reuse) = conn.exchange(self, method, key, query, cond, body).await?;
+            let (r, reuse) = match conn.exchange(self, method, key, query, cond, body).await {
+                Ok(res) => res,
+                Err(_) if reused && method == "GET" => {
+                    conn = self.dial().await?;
+                    conn.exchange(self, method, key, query, cond, body).await?
+                }
+                Err(e) => return Err(e),
+            };
             if reuse {
                 self.idle.lock().unwrap().push(conn);
             }
