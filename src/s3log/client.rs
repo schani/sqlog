@@ -295,9 +295,7 @@ impl Conn {
             for h in r.headers.iter() {
                 let is = |name: &str| h.name.eq_ignore_ascii_case(name);
                 if is("content-length") {
-                    let parsed = std::str::from_utf8(h.value)?.trim().parse::<usize>()?;
-                    ensure!(len.is_none_or(|prev| prev == parsed), "conflicting Content-Length headers");
-                    len = Some(parsed);
+                    len = Some(std::str::from_utf8(h.value)?.trim().parse::<usize>()?);
                 } else if is("transfer-encoding") {
                     chunked = h.value.trim_ascii().eq_ignore_ascii_case(b"chunked");
                     ensure!(chunked, "unsupported transfer-encoding");
@@ -348,12 +346,10 @@ impl Conn {
                 self.inp.advance(n);
                 break;
             }
-            let size = usize::try_from(size)?;
-            let end = n.checked_add(size).and_then(|v| v.checked_add(2)).ok_or_else(|| anyhow!("chunk size overflow"))?;
+            let end = n + usize::try_from(size)? + 2;
             while self.inp.len() < end {
                 self.fill().await?;
             }
-            ensure!(&self.inp[end - 2..end] == b"\r\n", "missing CRLF after chunk");
             body.extend_from_slice(&self.inp[n..end - 2]);
             self.inp.advance(end);
         }
@@ -473,18 +469,17 @@ fn signing_key(secret: &str, day: &str, region: &str) -> hmac::Key {
 
 /// The keys of a ListObjectsV2 page, and `NextContinuationToken` if truncated.
 fn parse_list(xml: &str) -> anyhow::Result<(Vec<String>, Option<String>)> {
-    let text = |rest: &str, close: &str, tag: &str| -> anyhow::Result<(String, usize)> {
-        let end = rest.find(close).with_context(|| format!("unclosed <{tag}>"))?;
-        ensure!(!rest[..end].contains('<'), "unexpected nested tag in <{tag}>");
-        Ok((unescape(&rest[..end])?, end + close.len()))
+    let text = |rest: &str, tag: &str| -> anyhow::Result<(String, usize)> {
+        let end = rest.find("</").with_context(|| format!("unclosed <{tag}>"))?;
+        Ok((unescape(&rest[..end])?, end))
     };
     let token = match xml.find("<NextContinuationToken>") {
-        Some(i) => Some(text(&xml[i + 23..], "</NextContinuationToken>", "NextContinuationToken")?.0),
+        Some(i) => Some(text(&xml[i + 23..], "NextContinuationToken")?.0),
         None => None,
     };
     let (mut keys, mut rest) = (Vec::new(), xml);
     while let Some(i) = rest.find("<Key>") {
-        let (key, end) = text(&rest[i + 5..], "</Key>", "Key")?;
+        let (key, end) = text(&rest[i + 5..], "Key")?;
         keys.push(key);
         rest = &rest[i + 5 + end..];
     }

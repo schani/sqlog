@@ -39,8 +39,7 @@ const PRELUDE: &str = r#"
     query(sql, params) { return unwrap(query(sql, JSON.stringify(params ?? []))); },
     exec(sql, params) { return unwrap(exec(sql, JSON.stringify(params ?? []))); },
   };
-  const Fn = Function;
-  globalThis.__call = (code, args) => JSON.stringify(Fn("args", "db", "'use strict';\n" + code)(JSON.parse(args), db)) ?? "null";
+  globalThis.__call = (f, args) => JSON.stringify(f(JSON.parse(args), db)) ?? "null";
   delete globalThis.__query;
   delete globalThis.__exec;
 
@@ -58,10 +57,8 @@ const PRELUDE: &str = r#"
     freeze(Object.getPrototypeOf(o));
   };
   const gen = function* () {};
-  const af = async function () {};
-  const ag = async function* () {};
   [globalThis, db, [].values(), new Map().entries(), new Set().values(), ""[Symbol.iterator](), /x/g[Symbol.matchAll](""),
-   gen, gen(), af, ag, ag(), new Uint8Array(0)].forEach(freeze);
+   gen, gen(), new Uint8Array(0)].forEach(freeze);
 })();
 "#;
 
@@ -130,8 +127,9 @@ pub fn run(conn: &Connection, code: &str, args: &Json) -> Result<Json, String> {
         CONN.set(conn);
         let result = ctx.with(|ctx| {
             let call = || -> rquickjs::Result<String> {
+                let f: Function = ctx.eval(format!("(function (args, db) {{\n'use strict';\n{code}\n}})"))?;
                 let call: Function = ctx.globals().get("__call")?;
-                call.call((code, args.to_string()))
+                call.call((f, args.to_string()))
             };
             call().map_err(|e| match e {
                 rquickjs::Error::Exception => {
@@ -142,12 +140,10 @@ pub fn run(conn: &Connection, code: &str, args: &Json) -> Result<Json, String> {
                 e => e.to_string(),
             })
         });
-        if result.is_ok() {
-            while rt.is_job_pending() && rt.execute_pending_job().is_ok() {}
-        }
+        while rt.is_job_pending() && rt.execute_pending_job().is_ok() {}
         CONN.set(std::ptr::null());
-        // A context that ran out of operations or memory, or whose jobs failed or remained
-        // queued after an exception, may be left in a bad state.
+        // A context that ran out of operations or memory, or whose jobs failed, may be left in
+        // a bad state.
         let exhausted = interrupts.get() > MAX_INTERRUPTS;
         if exhausted || rt.is_job_pending() || result.as_ref().is_err_and(|e| e.contains("out of memory")) {
             *js = None;

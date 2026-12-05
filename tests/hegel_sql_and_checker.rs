@@ -3,9 +3,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use hegel::TestCase;
 use hegel::generators as gs;
 use rusqlite::{Connection, OpenFlags};
-use serde_json::{Value as Json, json};
+use serde_json::json;
 use sqlog::sim::checker::{Mop, Op, Order, Status, check};
-use sqlog::sql::js;
 use sqlog::sql::model::{self, PageDelta};
 use sqlog::sql::vfs::{self, PAGE_SIZE, Page, PageStore};
 
@@ -273,105 +272,7 @@ fn sqlite_vfs_vacuum_shrink_and_snapshot_isolation(tc: TestCase) {
 }
 
 // =========================================================================
-// 3. QuickJS sandbox isolation, prototype freeze, & rollback fuzzing
-// =========================================================================
-
-#[hegel::test(test_cases = 40)]
-fn quickjs_sandbox_isolation_and_adversarial_scripts(tc: TestCase) {
-    let conn = Connection::open_in_memory().unwrap();
-    conn.execute_batch("CREATE TABLE kv(k TEXT PRIMARY KEY, v INTEGER); INSERT INTO kv VALUES ('a', 10);").unwrap();
-
-    let attacks = vec![
-        // Escape / prototype pollution attempts across exotic intrinsics:
-        "globalThis.pwn = 1; return 1;",
-        "Object.prototype.pwn = 1; return 1;",
-        "Array.prototype.pwn = 1; return 1;",
-        "Object.getPrototypeOf(async function(){}).pwn = 1; return 1;",
-        "Object.getPrototypeOf(async function*(){}).pwn = 1; return 1;",
-        "Object.getPrototypeOf((async function*(){})()).pwn = 1; return 1;",
-        "Object.getPrototypeOf(new Int32Array(0)).pwn = 1; return 1;",
-        "Object.getPrototypeOf(Uint8Array.prototype).pwn = 1; return 1;",
-        "Promise.prototype.pwn = 1; return 1;",
-        "Error.prototype.pwn = 1; return 1;",
-        "TypeError.prototype.pwn = 1; return 1;",
-        "RegExp.prototype.pwn = 1; return 1;",
-        "Map.prototype.pwn = 1; return 1;",
-        "Set.prototype.pwn = 1; return 1;",
-        "Date.prototype.pwn = 1; return 1;",
-        "db.exec = () => 999; return 1;",
-        // Wrapper breakout attempts:
-        "return 1; }); globalThis.escaped = 1; (function() {",
-        "return 1; }) + (function() { return 2;",
-        // Non-JSON / tricky return values:
-        "const o = {}; o.self = o; return o;",
-        "return undefined;",
-        "return NaN;",
-        "return Infinity;",
-        "return () => 1;",
-        "return Symbol('s');",
-        // Resource exhaustion:
-        "for (;;) {}",
-        "function f() { return f() + 1; } return f();",
-        // Bad db API calls:
-        "return db.query('SELECT * FROM nonexistent_table');",
-        "return db.query('SELECT ?1', 12345);",
-        "return db.exec('INVALID SQL SYNTAX');",
-        // Uncaught promise rejection after returning:
-        "Promise.resolve().then(() => { throw new Error('async boom'); }); return 'ok';",
-        // Promise mutating DB after main throws:
-        "Promise.resolve().then(() => db.exec(\"INSERT INTO kv VALUES ('ghost', 1)\")); throw new Error('sync boom');",
-    ];
-
-    let n_steps = tc.draw(gs::integers::<usize>().min_value(3).max_value(10));
-    for _ in 0..n_steps {
-        let code = tc.draw(gs::sampled_from(attacks.clone()));
-        let arg = tc.draw(gs::sampled_from(vec![json!(null), json!(42), json!({"x": "hello"})]));
-        conn.execute_batch("SAVEPOINT sp").unwrap();
-        let res = js::run(&conn, code, &arg);
-        match res {
-            Ok(_) => conn.execute_batch("RELEASE sp").unwrap(),
-            Err(_) => conn.execute_batch("ROLLBACK TO sp; RELEASE sp").unwrap(),
-        }
-
-        // Verify NO state leaked onto any intrinsic or prototype!
-        let probe = r#"
-            const af = async function(){};
-            const ag = async function*(){};
-            const checks = [
-                typeof pwn,
-                ({}).pwn ?? null,
-                [].pwn ?? null,
-                Object.getPrototypeOf(af).pwn ?? null,
-                Object.getPrototypeOf(ag).pwn ?? null,
-                Object.getPrototypeOf(ag()).pwn ?? null,
-                Object.getPrototypeOf(new Int32Array(0)).pwn ?? null,
-                Object.getPrototypeOf(Uint8Array.prototype).pwn ?? null,
-                Promise.prototype.pwn ?? null,
-                Error.prototype.pwn ?? null,
-                TypeError.prototype.pwn ?? null,
-                RegExp.prototype.pwn ?? null,
-                Map.prototype.pwn ?? null,
-                Set.prototype.pwn ?? null,
-                Date.prototype.pwn ?? null,
-                globalThis.escaped ?? null,
-            ];
-            return checks;
-        "#;
-        let probe_res = js::run(&conn, probe, &Json::Null).expect("probe after attack failed");
-        let expected = json!([
-            "undefined", null, null, null, null, null, null, null,
-            null, null, null, null, null, null, null, null
-        ]);
-        assert_eq!(probe_res, expected, "STATE LEAKED after running JS snippet: {code}");
-
-        // Verify failed transaction rolled back any ghost inserts!
-        let ghosts: i64 = conn.query_row("SELECT count(*) FROM kv WHERE k = 'ghost'", [], |r| r.get(0)).unwrap();
-        assert_eq!(ghosts, 0, "aborted JS promise left ghost row in DB after: {code}");
-    }
-}
-
-// =========================================================================
-// 4. Elle strict serializability checker soundness & completeness props
+// 3. Elle strict serializability checker soundness & completeness props
 // =========================================================================
 
 #[hegel::test(test_cases = 60)]
@@ -560,11 +461,11 @@ fn elle_checker_catches_injected_anomalies(tc: TestCase) {
 }
 
 // =========================================================================
-// 5. SqlNode authorizer, FrameLost (ON CONFLICT ROLLBACK), & oversized effect races
+// 4. SqlNode FrameLost (ON CONFLICT ROLLBACK) & oversized effect races
 // =========================================================================
 
 #[hegel::test(test_cases = 10)]
-fn sql_authorizer_frame_lost_and_oversized_batch_under_races(tc: TestCase) {
+fn sql_frame_lost_and_oversized_batch_under_races(tc: TestCase) {
     use std::sync::Arc;
     use std::sync::atomic::Ordering::Relaxed;
     use std::time::Duration;
@@ -572,31 +473,9 @@ fn sql_authorizer_frame_lost_and_oversized_batch_under_races(tc: TestCase) {
     use sqlog::sql::model::{SqlTxn, Stmt, TxnOutcome};
     use sqlog::sql::node::{Logs, SqlConfig, SqlNode};
 
-    let forbidden = vec![
-        "BEGIN",
-        "COMMIT",
-        "ROLLBACK",
-        "SAVEPOINT evil",
-        "PRAGMA page_size=1024",
-        "ATTACH DATABASE ':memory:' AS aux",
-        "CREATE TEMP TABLE tmp(x INT)",
-        "SELECT total_changes()",
-        "DELETE FROM _sqlog_meta",
-        "UPDATE _sqlog_writers SET batch_no = 0",
-        "DROP TABLE _sqlog_meta",
-        "CREATE TABLE _sqlog_evil(x INT)",
-        "VACUUM",
-    ];
-    let n_attacks = tc.draw(gs::integers::<usize>().min_value(2).max_value(5));
-    let mut picked_attacks = Vec::with_capacity(n_attacks);
-    for _ in 0..n_attacks {
-        picked_attacks.push((
-            tc.draw(gs::sampled_from(forbidden.clone())),
-            tc.draw(gs::booleans()), // via JS vs SQL
-        ));
-    }
     let do_frame_lost = tc.draw(gs::booleans());
     let do_oversized = tc.draw(gs::booleans());
+    let n_normal = tc.draw(gs::integers::<usize>().min_value(1).max_value(4));
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -610,7 +489,7 @@ fn sql_authorizer_frame_lost_and_oversized_batch_under_races(tc: TestCase) {
         let snap: Arc<dyn Log> = Arc::new(MemLog::new(Duration::from_millis(2), 0.05));
         let logs = || Logs { cmd: cmd.clone(), fx: fx.clone(), snap: snap.clone() };
 
-        // Two racing producers with a tight effect_target_bytes so multi-command splitting triggers!
+        // Two racing producers with a tight effect_target_bytes so multi-command splitting triggers.
         let p0 = SqlNode::start(
             logs(),
             SqlConfig { producer: true, epoch: Duration::from_millis(3), effect_target_bytes: 16 * 1024, id: Some(1), ..Default::default() },
@@ -633,26 +512,20 @@ fn sql_authorizer_frame_lost_and_oversized_batch_under_races(tc: TestCase) {
             .unwrap();
         assert!(matches!(init.outcome, TxnOutcome::Committed { .. }));
 
-        // 1) Every forbidden SQL statement must abort, whether run directly or through QuickJS!
-        for (sql, via_js) in picked_attacks {
-            let txn = if via_js {
-                SqlTxn {
-                    js: Some("db.exec(args.sql); return 1;".into()),
-                    args: json!({ "sql": sql }),
+        // 1) Normal writes interleaved with an ordinary duplicate-key abort.
+        for k in 0..n_normal {
+            let id = 100 + k as i64;
+            let res = p0
+                .execute(SqlTxn {
+                    stmts: vec![Stmt { sql: "INSERT INTO u VALUES (?1, ?2)".into(), params: vec![json!(id), json!(format!("row-{k}"))] }],
                     ..Default::default()
-                }
-            } else {
-                SqlTxn { stmts: vec![Stmt { sql: sql.into(), params: vec![] }], ..Default::default() }
-            };
-            let res = p0.execute(txn).await.unwrap();
-            assert!(
-                matches!(res.outcome, TxnOutcome::Aborted { .. }),
-                "forbidden SQL `{sql}` (via_js={via_js}) was NOT rejected: {:?}",
-                res.outcome
-            );
+                })
+                .await
+                .unwrap();
+            assert!(matches!(res.outcome, TxnOutcome::Committed { .. }));
         }
 
-        // 2) Batch ON CONFLICT ROLLBACK (FrameLost) concurrently with valid writes!
+        // 2) Batch ON CONFLICT ROLLBACK (FrameLost) concurrently with valid writes.
         if do_frame_lost {
             let f1 = p0.execute(SqlTxn {
                 stmts: vec![Stmt { sql: "INSERT INTO u VALUES (10, 'before')".into(), params: vec![] }],

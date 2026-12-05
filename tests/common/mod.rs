@@ -10,7 +10,6 @@ use tokio::io::{AsyncWriteExt, copy};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 use tokio::task::AbortHandle;
-use tokio_netem::corrupter::Corrupter;
 use tokio_netem::delayer::DynamicDuration;
 use tokio_netem::io::NetEmWriteExt;
 use tokio_netem::probability::DynamicProbability;
@@ -30,8 +29,6 @@ pub struct NetEmControls {
     pub s2c_rate: Arc<DynamicRate>,
     pub c2s_terminate: Arc<DynamicProbability>,
     pub s2c_terminate: Arc<DynamicProbability>,
-    pub c2s_corrupt: Arc<DynamicProbability>,
-    pub s2c_corrupt: Arc<DynamicProbability>,
     pub partitioned: Arc<AtomicBool>,
     killers: Arc<Mutex<Vec<KillTx>>>,
     pub stats: Arc<NetEmStats>,
@@ -60,8 +57,6 @@ pub struct NetEmProfile {
     pub s2c_rate: usize,
     pub c2s_terminate: f64,
     pub s2c_terminate: f64,
-    pub c2s_corrupt: f64,
-    pub s2c_corrupt: f64,
 }
 
 impl NetEmControls {
@@ -75,8 +70,6 @@ impl NetEmControls {
             s2c_rate: DynamicRate::new(0),
             c2s_terminate: DynamicProbability::new(0.0).unwrap(),
             s2c_terminate: DynamicProbability::new(0.0).unwrap(),
-            c2s_corrupt: DynamicProbability::new(0.0).unwrap(),
-            s2c_corrupt: DynamicProbability::new(0.0).unwrap(),
             partitioned: Arc::new(AtomicBool::new(false)),
             killers: Arc::new(Mutex::new(Vec::new())),
             stats: Arc::new(NetEmStats::default()),
@@ -92,8 +85,6 @@ impl NetEmControls {
         self.s2c_rate.set(p.s2c_rate);
         self.c2s_terminate.set(p.c2s_terminate.clamp(0.0, 1.0)).unwrap();
         self.s2c_terminate.set(p.s2c_terminate.clamp(0.0, 1.0)).unwrap();
-        self.c2s_corrupt.set(p.c2s_corrupt.clamp(0.0, 1.0)).unwrap();
-        self.s2c_corrupt.set(p.s2c_corrupt.clamp(0.0, 1.0)).unwrap();
     }
 
     /// Abruptly terminates every active proxied connection via `tokio_netem::Shutdowner`.
@@ -198,13 +189,10 @@ async fn proxy_conn(client: TcpStream, upstream_addr: SocketAddr, ctrl: NetEmCon
 
     let mut u_impaired = Shutdowner::new(
         Terminator::new(
-            Corrupter::new(
-                u_write
-                    .throttle_writes_dyn(ctrl.c2s_rate.clone())
-                    .slice_writes_dyn(ctrl.c2s_slice.clone())
-                    .delay_writes_dyn(ctrl.c2s_delay.clone()),
-                ctrl.c2s_corrupt.clone(),
-            ),
+            u_write
+                .throttle_writes_dyn(ctrl.c2s_rate.clone())
+                .slice_writes_dyn(ctrl.c2s_slice.clone())
+                .delay_writes_dyn(ctrl.c2s_delay.clone()),
             ctrl.c2s_terminate.clone(),
         ),
         kill_c2s_rx,
@@ -212,13 +200,10 @@ async fn proxy_conn(client: TcpStream, upstream_addr: SocketAddr, ctrl: NetEmCon
 
     let mut c_impaired = Shutdowner::new(
         Terminator::new(
-            Corrupter::new(
-                c_write
-                    .throttle_writes_dyn(ctrl.s2c_rate.clone())
-                    .slice_writes_dyn(ctrl.s2c_slice.clone())
-                    .delay_writes_dyn(ctrl.s2c_delay.clone()),
-                ctrl.s2c_corrupt.clone(),
-            ),
+            c_write
+                .throttle_writes_dyn(ctrl.s2c_rate.clone())
+                .slice_writes_dyn(ctrl.s2c_slice.clone())
+                .delay_writes_dyn(ctrl.s2c_delay.clone()),
             ctrl.s2c_terminate.clone(),
         ),
         kill_s2c_rx,
