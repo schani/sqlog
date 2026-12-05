@@ -24,6 +24,10 @@ pub struct BenchConfig {
 pub(crate) const INITIAL_BALANCE: i64 = 1000;
 
 pub async fn run(make_log: impl AsyncFn() -> anyhow::Result<Arc<dyn Log>>, cfg: BenchConfig) -> anyhow::Result<bool> {
+    anyhow::ensure!(
+        cfg.writers > 0 && cfg.accounts > 0 && cfg.clients > 0 && !cfg.duration.is_zero(),
+        "writers, accounts, clients and duration must be positive"
+    );
     let mut writers = Vec::new();
     for _ in 0..cfg.writers {
         writers.push(Node::start(make_log().await?, cfg.node.clone()));

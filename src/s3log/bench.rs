@@ -114,7 +114,9 @@ pub async fn main(a: BenchArgs) -> anyhow::Result<bool> {
 
 fn stall(ms: &str) -> anyhow::Result<std::ops::RangeInclusive<Duration>> {
     let (lo, hi) = ms.split_once('-').ok_or_else(|| anyhow::anyhow!("--stall-ms is MIN-MAX"))?;
-    Ok(Duration::from_millis(lo.parse()?)..=Duration::from_millis(hi.parse()?))
+    let (lo, hi): (u64, u64) = (lo.parse()?, hi.parse()?);
+    anyhow::ensure!(lo <= hi, "--stall-ms MIN must be <= MAX");
+    Ok(Duration::from_millis(lo)..=Duration::from_millis(hi))
 }
 
 const KEYS: u32 = 100;
@@ -152,24 +154,27 @@ pub async fn run(log: S3Log, cfg: BenchConfig) -> anyhow::Result<bool> {
         (_, Some(_)) => (0, 0),
         _ => (cfg.producers, cfg.readers),
     };
-    anyhow::ensure!(cfg.clients > 0, "need at least one client");
+    anyhow::ensure!(cfg.clients > 0 && !cfg.duration.is_zero(), "clients and duration must be positive");
+    anyhow::ensure!((0.0..=1.0).contains(&cfg.slow_frac), "slow_frac must be in 0.0..=1.0");
+    anyhow::ensure!(cfg.writers_produce.as_ref().is_none_or(|r| r.start() <= r.end()), "stall range min must be <= max");
     anyhow::ensure!(cfg.writers_produce.is_some() || n_producers > 0 && (n_readers > 0 || cfg.every_writer_produces), "need a producer and a reader");
     anyhow::ensure!(cfg.kill_producer_after.is_none() || n_producers > 1, "kill_producer_after requires at least two producers");
     let lag = log.config.lag;
     let wait = 5 * lag + Duration::from_secs(if cfg.no_wait { 300 } else { 10 });
     let producers: Vec<_> = (0..n_producers).map(|_| Replica::start(log.clone(), Counters::default(), true)).collect();
-    let readers: Vec<_> = (0..n_readers).map(|_| Replica::start(log.clone(), Counters::default(), false).0).collect();
+    let readers: Vec<_> = (0..n_readers).map(|_| Replica::start(log.clone(), Counters::default(), false)).collect();
     let n_drivers = if cfg.writers_produce.is_some() { cfg.clients } else { 0 };
     let drivers: Vec<_> = (0..n_drivers).map(|_| Replica::passive(log.clone(), Counters::default())).collect();
-    if let Some(after) = cfg.kill_producer_after {
+    let killer = cfg.kill_producer_after.map(|after| {
         let producers = producers.clone();
         tokio::spawn(async move {
             sleep(after).await;
             let i = (0..producers.len()).max_by_key(|&i| producers[i].0.stats.written.load(Relaxed)).unwrap();
             producers[i].1.abort();
             println!("killed producer {i} at {after:?}");
-        });
-    }
+        })
+        .abort_handle()
+    });
 
     let t0 = Instant::now();
     let deadline = t0 + cfg.duration;
@@ -180,7 +185,7 @@ pub async fn run(log: S3Log, cfg: BenchConfig) -> anyhow::Result<bool> {
             } else if cfg.writers_produce.is_some() {
                 drivers[c].clone()
             } else {
-                readers[c % readers.len()].clone()
+                readers[c % readers.len()].0.clone()
             };
             let (log, slow, no_wait, stall) = (log.clone(), cfg.slow_frac, cfg.no_wait, cfg.writers_produce.clone());
             tokio::spawn(async move {
@@ -226,7 +231,12 @@ pub async fn run(log: S3Log, cfg: BenchConfig) -> anyhow::Result<bool> {
         }
         anyhow::ensure!(t.elapsed() < wait, "drain: final command not acked");
     };
-    let follower = readers.first().or(producers.first().map(|p| &p.0)).or(drivers.first()).unwrap();
+    let follower = readers
+        .first()
+        .map(|(r, _)| r)
+        .or_else(|| producers.iter().find(|(_, h)| !h.is_finished()).map(|(r, _)| r))
+        .or(drivers.first())
+        .unwrap();
     let fin_outcome = timeout(wait, async {
         match &cfg.writers_produce {
             Some(stall) => follower.drive(&fin, stall.clone()).await,
@@ -312,7 +322,13 @@ pub async fn run(log: S3Log, cfg: BenchConfig) -> anyhow::Result<bool> {
     for r in &drivers {
         r.catch_up().await?;
     }
-    let live: Vec<_> = producers.iter().filter(|(_, h)| !h.is_finished()).map(|(r, _)| r).chain(&readers).chain(&drivers).collect();
+    let live: Vec<_> = producers
+        .iter()
+        .filter(|(_, h)| !h.is_finished())
+        .map(|(r, _)| r)
+        .chain(readers.iter().map(|(r, _)| r))
+        .chain(&drivers)
+        .collect();
     for (i, r) in live.iter().enumerate() {
         let t = Instant::now();
         while r.progress().0 <= effects.len() as u64 && t.elapsed() < wait {
@@ -375,6 +391,12 @@ pub async fn run(log: S3Log, cfg: BenchConfig) -> anyhow::Result<bool> {
         println!("FAIL: {f}");
     }
     println!("{}", if fails.is_empty() { "PASS" } else { "FAIL" });
+    if let Some(k) = killer {
+        k.abort();
+    }
+    for (_, h) in producers.iter().chain(&readers) {
+        h.abort();
+    }
     Ok(fails.is_empty())
 }
 

@@ -50,6 +50,8 @@ pub async fn run(
     make_logs: impl AsyncFn() -> anyhow::Result<Logs>,
     cfg: SqlBenchConfig,
 ) -> anyhow::Result<bool> {
+    anyhow::ensure!(cfg.producers > 0, "need at least one producer");
+    anyhow::ensure!(cfg.accounts > 0 && cfg.clients > 0 && !cfg.duration.is_zero(), "accounts, clients and duration must be positive");
     let mut nodes = Vec::new();
     for (role, count, producer) in [("producer", cfg.producers, true), ("writer", cfg.writers, false), ("reader", cfg.readers, false)] {
         for _ in 0..count {
@@ -61,8 +63,6 @@ pub async fn run(
     // Without writer nodes, clients submit to producers, which hand out outcomes on publishing.
     let client_role = if cfg.writers > 0 { "writer" } else { "producer" };
     let writers: Vec<_> = nodes.iter().filter(|(r, _)| *r == client_role).map(|(_, n)| n.clone()).collect();
-    anyhow::ensure!(cfg.producers > 0, "need at least one producer");
-    anyhow::ensure!(cfg.accounts > 0 && cfg.clients > 0 && !cfg.duration.is_zero(), "accounts, clients and duration must be positive");
 
     let t0 = Instant::now();
     for setup in [
@@ -184,19 +184,21 @@ pub async fn run(
     let snapshots: u64 = nodes.iter().map(|(_, n)| n.stats.snapshots.load(Relaxed)).sum();
     println!("{snapshots} snapshots written; a node started now caught up in {:.2?} ({} restores)", t.elapsed(), late.stats.restores.load(Relaxed));
     nodes.push(("late", late));
-    // A snapshot announcement or its command trim may have advanced fx_next while `late` was
-    // catching up; align every node to the same version before comparing digests.
-    loop {
-        let hi = nodes.iter().map(|(_, n)| n.progress().fx_next).max().unwrap_or(0);
-        let lo = nodes.iter().map(|(_, n)| n.progress().fx_next).min().unwrap_or(0);
-        if hi == lo {
-            break;
+    // A snapshot announcement or its command trim may advance fx_next while `late` catches up
+    // or while digests are computed; wait for in-flight snapshots and re-align if fx_next moves.
+    let digests = loop {
+        while nodes.iter().any(|(_, n)| n.is_snapshotting()) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
+        let hi = nodes.iter().map(|(_, n)| n.progress().fx_next).max().unwrap_or(0);
         for (_, n) in &nodes {
             n.wait_fx(hi).await;
         }
-    }
-    let digests: Vec<_> = nodes.iter().map(|(_, n)| n.digest()).collect();
+        let digests: Vec<_> = nodes.iter().map(|(_, n)| n.digest()).collect();
+        if nodes.iter().all(|(_, n)| !n.is_snapshotting() && n.progress().fx_next == hi) {
+            break digests;
+        }
+    };
     let same = digests.windows(2).all(|w| w[0] == w[1]);
     let (_, last) = nodes.last().unwrap();
     let check = last.query("PRAGMA integrity_check", &[], 0).await?;
