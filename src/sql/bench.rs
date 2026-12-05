@@ -62,6 +62,7 @@ pub async fn run(
     let client_role = if cfg.writers > 0 { "writer" } else { "producer" };
     let writers: Vec<_> = nodes.iter().filter(|(r, _)| *r == client_role).map(|(_, n)| n.clone()).collect();
     anyhow::ensure!(cfg.producers > 0, "need at least one producer");
+    anyhow::ensure!(cfg.accounts > 0 && cfg.clients > 0 && !cfg.duration.is_zero(), "accounts, clients and duration must be positive");
 
     let t0 = Instant::now();
     for setup in [

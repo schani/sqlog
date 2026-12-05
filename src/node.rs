@@ -170,9 +170,11 @@ impl Node {
     /// Applies exactly the records before `tail`. Caller holds `applier`.
     async fn catch_up(&self, tail: u64) -> anyhow::Result<()> {
         while self.next_seq() < tail {
-            let mut records = self.log.read(self.next_seq(), Duration::ZERO).await?;
+            let before = self.next_seq();
+            let mut records = self.log.read(before, Duration::ZERO).await?;
             records.retain(|r| r.seq < tail);
             self.apply(&records);
+            anyhow::ensure!(self.next_seq() > before, "log missing record at {before} while catching up to {tail}");
         }
         Ok(())
     }

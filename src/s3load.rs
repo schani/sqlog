@@ -92,7 +92,7 @@ pub fn main(a: Args) -> anyhow::Result<()> {
                 let (b, s) = (ticks(), Instant::now());
                 std::thread::sleep(end.saturating_duration_since(Instant::now()));
                 let (e, secs) = (ticks(), s.elapsed().as_secs_f64());
-                let cores = |b: u64, e: u64| (e - b) as f64 / 100.0 / secs;
+                let cores = |b: u64, e: u64| e.saturating_sub(b) as f64 / 100.0 / secs;
                 (cores(b.0, e.0), b.1.zip(e.1).map(|(b, e)| cores(b, e)), secs)
             }
         });
@@ -281,15 +281,15 @@ impl Conn {
     /// Reads one response, skipping its body.
     async fn recv(&mut self, want_etag: bool) -> anyhow::Result<Reply> {
         loop {
-            let mut headers = [httparse::EMPTY_HEADER; 16];
+            let mut headers = [httparse::EMPTY_HEADER; 64];
             let mut r = httparse::Response::new(&mut headers);
             if let httparse::Status::Complete(head) = r.parse(&self.buf)? {
                 let (mut len, mut etag) = (0, None);
                 for h in r.headers.iter() {
                     if h.name.eq_ignore_ascii_case("content-length") {
-                        len = std::str::from_utf8(h.value)?.parse()?;
+                        len = std::str::from_utf8(h.value)?.trim().parse()?;
                     } else if want_etag && h.name.eq_ignore_ascii_case("etag") {
-                        etag = Some(String::from_utf8_lossy(h.value).into_owned());
+                        etag = Some(String::from_utf8_lossy(h.value.trim_ascii()).into_owned());
                     }
                 }
                 let status = r.code.unwrap_or(0);

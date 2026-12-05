@@ -219,7 +219,8 @@ impl S3Log {
     /// Raises the watermark from `w` to `bound(now - lag)` if that is higher, returning the new
     /// value. Fails if it changed since `w` was read.
     async fn raise(&self, (w, etag): &Watermark) -> anyhow::Result<Option<Watermark>> {
-        let to = bound(now_ms() - self.config.lag.as_millis() as u64);
+        let lag_ms = u64::try_from(self.config.lag.as_millis()).unwrap_or(u64::MAX);
+        let to = bound(now_ms().saturating_sub(lag_ms));
         if to <= *w {
             return Ok(None);
         }

@@ -102,7 +102,8 @@ impl State {
             }
             Proc::Incr { key, by } => {
                 let Some(cur) = self.int(key) else { return Outcome::Aborted(format!("{key} is not an integer")) };
-                self.kv.insert(key.clone(), Value::Int(cur + by));
+                let Some(next) = cur.checked_add(*by) else { return Outcome::Aborted("integer overflow".into()) };
+                self.kv.insert(key.clone(), Value::Int(next));
             }
             Proc::Transfer { from, to, amount } => {
                 let (Some(a), Some(b)) = (self.int(from), self.int(to)) else {
@@ -112,8 +113,11 @@ impl State {
                     return Outcome::Aborted("insufficient funds".into());
                 }
                 if from != to {
-                    self.kv.insert(from.clone(), Value::Int(a - amount));
-                    self.kv.insert(to.clone(), Value::Int(b + amount));
+                    let (Some(na), Some(nb)) = (a.checked_sub(*amount), b.checked_add(*amount)) else {
+                        return Outcome::Aborted("integer overflow".into());
+                    };
+                    self.kv.insert(from.clone(), Value::Int(na));
+                    self.kv.insert(to.clone(), Value::Int(nb));
                 }
             }
         }

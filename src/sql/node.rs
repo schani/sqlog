@@ -620,11 +620,13 @@ impl SqlNode {
     /// Caller holds `applier`.
     async fn produce(&self, exec: &mut Option<(Connection, u64)>, records: &[Record]) -> anyhow::Result<()> {
         let p = self.progress();
-        let records: Vec<_> = records.iter().filter(|r| r.seq >= p.cmd_next).collect();
+        let mut records: Vec<_> = records.iter().filter(|r| r.seq >= p.cmd_next).collect();
         let Some(first) = records.first() else {
             return Ok(()); // others' effects moved us past these; wait for later records
         };
         anyhow::ensure!(first.seq == p.cmd_next, "next command is {}, but effects cover up to {}", first.seq, p.cmd_next);
+        let contig = records.iter().enumerate().take_while(|&(i, r)| r.seq == p.cmd_next + i as u64).count();
+        records.truncate(contig);
         let base = self.store.latest();
         // The connection's page cache must reflect the latest version; reopening is the
         // simple way to get there after others' effects or a discarded attempt.

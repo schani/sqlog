@@ -152,7 +152,9 @@ pub async fn run(log: S3Log, cfg: BenchConfig) -> anyhow::Result<bool> {
         (_, Some(_)) => (0, 0),
         _ => (cfg.producers, cfg.readers),
     };
+    anyhow::ensure!(cfg.clients > 0, "need at least one client");
     anyhow::ensure!(cfg.writers_produce.is_some() || n_producers > 0 && (n_readers > 0 || cfg.every_writer_produces), "need a producer and a reader");
+    anyhow::ensure!(cfg.kill_producer_after.is_none() || n_producers > 1, "kill_producer_after requires at least two producers");
     let lag = log.config.lag;
     let wait = 5 * lag + Duration::from_secs(if cfg.no_wait { 300 } else { 10 });
     let producers: Vec<_> = (0..n_producers).map(|_| Replica::start(log.clone(), Counters::default(), true)).collect();
