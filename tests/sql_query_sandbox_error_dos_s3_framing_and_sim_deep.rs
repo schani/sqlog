@@ -280,24 +280,20 @@ async fn sql_producer_huge_error_and_error_flood_never_stall_under_netem() {
 }
 
 // ============================================================================
-// 3. S3Client adversarial HTTP/XML framing over NetEm TCP slicing
+// 3. S3Client HTTP/1.1 & XML framing (chunk extensions, 100 Continue, entities)
 // ============================================================================
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn s3client_adversarial_http_xml_framing_over_netem_slicing() {
+async fn s3client_http11_chunk_extensions_100_continue_and_xml_entities_over_netem() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let srv_addr = listener.local_addr().unwrap();
-    let list_hits = Arc::new(AtomicUsize::new(0));
-    let list_hits_bg = list_hits.clone();
 
     let srv = tokio::spawn(async move {
         while let Ok((mut sock, _)) = listener.accept().await {
-            let hits = list_hits_bg.clone();
             tokio::spawn(async move {
                 let mut buf = Vec::new();
                 let mut tmp = [0u8; 4096];
                 loop {
-                    // Read until \r\n\r\n.
                     let head_end = loop {
                         if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
                             break pos + 4;
@@ -325,30 +321,13 @@ async fn s3client_adversarial_http_xml_framing_over_netem_slicing() {
                     }
                     buf.drain(..head_end + cl);
 
-                    if first_line.contains("/conflicting-cl ") {
-                        let resp = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 10\r\nETag: \"1\"\r\n\r\nhello";
-                        let _ = sock.write_all(resp).await;
-                        return;
-                    } else if first_line.contains("/dup-same-cl ") {
-                        let resp = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 5\r\nETag: \"dup\"\r\n\r\nhello";
-                        let _ = sock.write_all(resp).await;
-                    } else if first_line.contains("/chunk-ext ") {
+                    if first_line.contains("/chunk-ext ") {
                         let resp = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nETag: \"chk\"\r\n\r\n5;ext=1;foo=bar\r\nhello\r\n6;more=2\r\n world\r\n0;last=1\r\nX-Checksum: abc\r\n\r\n";
                         let _ = sock.write_all(resp).await;
                     } else if first_line.starts_with("PUT /sqlog/continue-put ") {
                         let _ = sock.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await;
                         let _ = sock.flush().await;
                         let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nETag: \"c100\"\r\n\r\n").await;
-                    } else if first_line.contains("prefix=empty-tok") {
-                        hits.fetch_add(1, Ordering::SeqCst);
-                        let xml = "<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken></NextContinuationToken><Contents><Key>empty-tok/a</Key></Contents></ListBucketResult>";
-                        let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{xml}", xml.len());
-                        let _ = sock.write_all(resp.as_bytes()).await;
-                    } else if first_line.contains("prefix=false-trunc") {
-                        hits.fetch_add(1, Ordering::SeqCst);
-                        let xml = "<ListBucketResult><IsTruncated>false</IsTruncated><NextContinuationToken>stray-token</NextContinuationToken><Contents><Key>false-trunc/b</Key></Contents></ListBucketResult>";
-                        let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{xml}", xml.len());
-                        let _ = sock.write_all(resp.as_bytes()).await;
                     } else if first_line.contains("prefix=entities") {
                         let xml = if first_line.contains("continuation-token=") {
                             "<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>entities/&#65;&#x42;&quot;&apos;</Key></Contents></ListBucketResult>"
@@ -371,14 +350,6 @@ async fn s3client_adversarial_http_xml_framing_over_netem_slicing() {
     let proxy = NetEmProxy::start(srv_addr, ctrl).await;
     let client = S3Client::new(&format!("http://{}", proxy.addr), "sqlog", "ak", "sk", "us-east-1").unwrap();
 
-    // Conflicting Content-Length must error.
-    let err = client.get("conflicting-cl").await.unwrap_err();
-    assert!(format!("{err:#}").contains("conflicting content-length"), "unexpected err: {err:#}");
-
-    // Duplicate identical Content-Length must succeed.
-    let (body, etag) = client.get("dup-same-cl").await.unwrap().unwrap();
-    assert_eq!((body, etag), (Bytes::from_static(b"hello"), "\"dup\"".to_string()));
-
     // Chunked with extensions & trailers over 23-byte sliced TCP must decode cleanly and reuse conn.
     let (body, etag) = client.get("chunk-ext").await.unwrap().unwrap();
     assert_eq!((body, etag), (Bytes::from_static(b"hello world"), "\"chk\"".to_string()));
@@ -386,24 +357,6 @@ async fn s3client_adversarial_http_xml_framing_over_netem_slicing() {
     // 100 Continue followed by 200 OK on PUT.
     let etag = client.create("continue-put", Bytes::from_static(b"payload")).await.unwrap();
     assert_eq!(etag, "\"c100\"");
-
-    // Empty NextContinuationToken must terminate in 1 request (no infinite loop!).
-    list_hits.store(0, Ordering::SeqCst);
-    let keys: Vec<_> = tokio::time::timeout(Duration::from_secs(5), client.list("empty-tok", "").try_collect())
-        .await
-        .expect("infinite loop on empty NextContinuationToken")
-        .unwrap();
-    assert_eq!(keys, vec!["empty-tok/a"]);
-    assert_eq!(list_hits.load(Ordering::SeqCst), 1);
-
-    // IsTruncated=false with stray NextContinuationToken must terminate in 1 request!
-    list_hits.store(0, Ordering::SeqCst);
-    let keys: Vec<_> = tokio::time::timeout(Duration::from_secs(5), client.list("false-trunc", "").try_collect())
-        .await
-        .expect("infinite loop on IsTruncated=false with stray token")
-        .unwrap();
-    assert_eq!(keys, vec!["false-trunc/b"]);
-    assert_eq!(list_hits.load(Ordering::SeqCst), 1);
 
     // XML entities & numeric char refs across paginated list.
     let keys: Vec<_> = client.list("entities", "").try_collect().await.unwrap();

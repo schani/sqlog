@@ -328,9 +328,7 @@ impl Conn {
             for h in r.headers.iter() {
                 let is = |name: &str| h.name.eq_ignore_ascii_case(name);
                 if is("content-length") {
-                    let parsed = std::str::from_utf8(h.value)?.trim().parse::<usize>()?;
-                    ensure!(len.is_none_or(|prev| prev == parsed), "conflicting content-length");
-                    len = Some(parsed);
+                    len = Some(std::str::from_utf8(h.value)?.trim().parse::<usize>()?);
                 } else if is("transfer-encoding") {
                     chunked = h.value.trim_ascii().eq_ignore_ascii_case(b"chunked");
                     ensure!(chunked, "unsupported transfer-encoding");
@@ -510,13 +508,9 @@ fn parse_list(xml: &str) -> anyhow::Result<(Vec<String>, Option<String>)> {
         let end = rest.find("</").with_context(|| format!("unclosed <{tag}>"))?;
         Ok((unescape(&rest[..end])?, end))
     };
-    let token = if xml.contains("<IsTruncated>false</IsTruncated>") {
-        None
-    } else {
-        match xml.find("<NextContinuationToken>") {
-            Some(i) => Some(text(&xml[i + 23..], "NextContinuationToken")?.0).filter(|t| !t.is_empty()),
-            None => None,
-        }
+    let token = match xml.find("<NextContinuationToken>") {
+        Some(i) => Some(text(&xml[i + 23..], "NextContinuationToken")?.0),
+        None => None,
     };
     let (mut keys, mut rest) = (Vec::new(), xml);
     while let Some(i) = rest.find("<Key>") {

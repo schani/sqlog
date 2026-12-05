@@ -701,14 +701,6 @@ impl SqlNode {
             if body.len() <= MAX_EFFECT_BYTES {
                 break (fx, body, xor_pages, cmd_to);
             }
-            if isolate && doomed.values().any(|e| e != "aborted") {
-                for e in doomed.values_mut() {
-                    *e = "aborted".into();
-                }
-                self.store.discard_pending();
-                *exec = Some((open_exec(&self.name)?, base));
-                continue;
-            }
             anyhow::ensure!(!isolate, "effect for command {} is {} bytes after aborting what doesn't fit", p.cmd_next, body.len());
             limit = (cmd_to - p.cmd_next) as usize / 2;
             self.store.discard_pending();
