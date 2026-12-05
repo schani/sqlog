@@ -183,6 +183,18 @@ pub async fn run(
     let snapshots: u64 = nodes.iter().map(|(_, n)| n.stats.snapshots.load(Relaxed)).sum();
     println!("{snapshots} snapshots written; a node started now caught up in {:.2?} ({} restores)", t.elapsed(), late.stats.restores.load(Relaxed));
     nodes.push(("late", late));
+    // A snapshot announcement or its command trim may have advanced fx_next while `late` was
+    // catching up; align every node to the same version before comparing digests.
+    loop {
+        let hi = nodes.iter().map(|(_, n)| n.progress().fx_next).max().unwrap_or(0);
+        let lo = nodes.iter().map(|(_, n)| n.progress().fx_next).min().unwrap_or(0);
+        if hi == lo {
+            break;
+        }
+        for (_, n) in &nodes {
+            n.wait_fx(hi).await;
+        }
+    }
     let digests: Vec<_> = nodes.iter().map(|(_, n)| n.digest()).collect();
     let same = digests.windows(2).all(|w| w[0] == w[1]);
     let (_, last) = nodes.last().unwrap();
@@ -198,6 +210,9 @@ pub async fn run(
         if integrity { "ok" } else { "FAILED" },
         if conserved { "ok" } else { "WRONG" }
     );
+    for (_, n) in &nodes {
+        n.stop();
+    }
     let ok = same && integrity && conserved;
     println!("{}", if ok { "PASS" } else { "FAIL" });
     Ok(ok)

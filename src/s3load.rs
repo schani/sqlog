@@ -88,7 +88,7 @@ pub fn main(a: Args) -> anyhow::Result<()> {
             let server = a.server_pid;
             move || {
                 let ticks = || (ticks(me), server.map(ticks));
-                std::thread::sleep(warm - Instant::now());
+                std::thread::sleep(warm.saturating_duration_since(Instant::now()));
                 let (b, s) = (ticks(), Instant::now());
                 std::thread::sleep(end.saturating_duration_since(Instant::now()));
                 let (e, secs) = (ticks(), s.elapsed().as_secs_f64());
@@ -307,5 +307,54 @@ impl Conn {
         self.buf.reserve(64 * 1024);
         anyhow::ensure!(self.stream.read_buf(&mut self.buf).await? > 0, "connection closed");
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(endpoint: &str, op: Op, conns: usize, pipeline: usize, signed_client: Option<Client>) -> Args {
+        Args {
+            endpoint: endpoint.to_string(),
+            bucket: "sqlog".to_string(),
+            op,
+            conns,
+            secs: 1,
+            size: 64,
+            pipeline,
+            threads: Some(2),
+            server_pid: None,
+            signed_client,
+        }
+    }
+
+    #[test]
+    fn validates_invalid_args() {
+        let mut a = args("http://127.0.0.1:9100", Op::Put, 0, 1, None);
+        assert!(main(a).is_err());
+        a = args("http://127.0.0.1:9100", Op::Cas, 2, 2, None);
+        assert!(main(a).is_err());
+        a = args("http://127.0.0.1:9100", Op::Put, 2, 1, Some(Client::Lean));
+        assert!(main(a).is_err());
+        a = args("https://127.0.0.1:9100", Op::Put, 2, 1, None);
+        assert!(main(a).is_err());
+    }
+
+    #[test]
+    fn pipelined_create_and_cas_against_s3mem() {
+        let rt = crate::s3mem::runtime(Some(2)).unwrap();
+        let (addr, srv) = rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let h = tokio::spawn(crate::s3mem::serve(listener)).abort_handle();
+            (addr, h)
+        });
+        let endpoint = format!("http://{addr}");
+        main(args(&endpoint, Op::Create, 4, 4, None)).unwrap();
+        main(args(&endpoint, Op::Cas, 4, 1, None)).unwrap();
+        main(args(&endpoint, Op::Create, 2, 1, Some(Client::Lean))).unwrap();
+        srv.abort();
+        rt.shutdown_background();
     }
 }

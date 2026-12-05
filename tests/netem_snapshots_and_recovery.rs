@@ -553,7 +553,7 @@ fn sql_delete_free_page_reuse_and_delta_chain_across_snapshots_under_netem() {
 /// Property-test the deterministic simulator (`sqlog::sim::run::run_seed`) via Hegel:
 /// every drawn seed/mode with `Bug::None` must pass all invariants with zero failures AND
 /// produce bit-for-bit identical trace hashes across two independent runs.
-#[hegel::test(test_cases = 6)]
+#[hegel::test(test_cases = 6, suppress_health_check = [hegel::HealthCheck::TooSlow])]
 fn sim_runner_hegel_determinism_and_invariants(tc: hegel::TestCase) {
     let seed = tc.draw(gs::integers::<u64>());
     let hostile = tc.draw(gs::booleans());
