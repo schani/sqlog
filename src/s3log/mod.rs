@@ -475,7 +475,7 @@ impl<S: StateMachine> Replica<S> {
         let next = self.progress().0;
         if next > p.seen_next {
             let now = std::time::Instant::now();
-            let gap = (now - p.seen_at) / (next - p.seen_next) as u32;
+            let gap = (now - p.seen_at) / u32::try_from(next - p.seen_next).unwrap_or(u32::MAX);
             p.gap = p.gap.mul_f64(0.8) + gap.mul_f64(0.2);
             (p.seen_at, p.seen_next) = (now, next);
         }

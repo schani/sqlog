@@ -148,6 +148,16 @@ struct Sample {
     done: Duration,
 }
 
+struct AbortOnDrop(Vec<tokio::task::AbortHandle>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        for h in &self.0 {
+            h.abort();
+        }
+    }
+}
+
 pub async fn run(log: S3Log, cfg: BenchConfig) -> anyhow::Result<bool> {
     let (n_producers, n_readers) = match (cfg.every_writer_produces, &cfg.writers_produce) {
         (true, _) => (cfg.clients, 0),
@@ -175,6 +185,9 @@ pub async fn run(log: S3Log, cfg: BenchConfig) -> anyhow::Result<bool> {
         })
         .abort_handle()
     });
+    let mut cleanup = AbortOnDrop(
+        producers.iter().chain(&readers).map(|(_, h)| h.clone()).chain(killer).collect(),
+    );
 
     let t0 = Instant::now();
     let deadline = t0 + cfg.duration;
@@ -217,6 +230,7 @@ pub async fn run(log: S3Log, cfg: BenchConfig) -> anyhow::Result<bool> {
             })
         })
         .collect();
+    cleanup.0.extend(clients.iter().map(|h| h.abort_handle()));
     let mut samples = Vec::new();
     for h in clients {
         samples.extend(h.await?);
@@ -391,12 +405,6 @@ pub async fn run(log: S3Log, cfg: BenchConfig) -> anyhow::Result<bool> {
         println!("FAIL: {f}");
     }
     println!("{}", if fails.is_empty() { "PASS" } else { "FAIL" });
-    if let Some(k) = killer {
-        k.abort();
-    }
-    for (_, h) in producers.iter().chain(&readers) {
-        h.abort();
-    }
     Ok(fails.is_empty())
 }
 
