@@ -39,7 +39,7 @@ pub struct CmdBatch {
     pub txns: Vec<SqlTxn>,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum TxnOutcome {
     /// `rows` are those of the last statement that returned rows; `result` is what JavaScript
@@ -47,10 +47,14 @@ pub enum TxnOutcome {
     Committed {
         changes: u64,
         rows: Vec<Vec<Json>>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "some_json")]
         result: Option<Json>,
     },
     Aborted { error: String },
+}
+
+fn some_json<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Json>, D::Error> {
+    Json::deserialize(d).map(Some)
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -155,4 +159,24 @@ pub fn digest(pages: &[(u32, Page)], db_pages: u32) -> u64 {
         h.update(page);
     }
     h.digest()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn txn_outcome_preserves_some_null_result() {
+        for outcome in [
+            TxnOutcome::Committed { changes: 1, rows: vec![], result: None },
+            TxnOutcome::Committed { changes: 1, rows: vec![], result: Some(Json::Null) },
+            TxnOutcome::Committed { changes: 2, rows: vec![], result: Some(serde_json::json!({ "ok": true })) },
+            TxnOutcome::Aborted { error: "boom".into() },
+        ] {
+            let decoded: TxnOutcome = decode(&encode(&outcome)).unwrap();
+            assert_eq!(decoded, outcome, "msgpack round-trip failed");
+            let json_roundtrip: TxnOutcome = serde_json::from_str(&serde_json::to_string(&outcome).unwrap()).unwrap();
+            assert_eq!(json_roundtrip, outcome, "json round-trip failed");
+        }
+    }
 }

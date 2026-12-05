@@ -62,10 +62,18 @@ const PRELUDE: &str = r#"
 })();
 "#;
 
+#[derive(Default)]
+struct Rejections {
+    unhandled: usize,
+    first: Option<String>,
+    oom: bool,
+}
+
 struct Js {
     rt: Runtime,
     ctx: Context,
     interrupts: Rc<Cell<u32>>,
+    rejections: Rc<RefCell<Rejections>>,
 }
 
 thread_local! {
@@ -83,6 +91,25 @@ fn setup() -> rquickjs::Result<Js> {
     rt.set_interrupt_handler(Some(Box::new(move || {
         counter.set(counter.get() + 1);
         counter.get() > MAX_INTERRUPTS
+    })));
+    let rejections = Rc::new(RefCell::new(Rejections::default()));
+    let rej_tracker = rejections.clone();
+    rt.set_host_promise_rejection_tracker(Some(Box::new(move |_, _, reason, is_handled| {
+        let mut r = rej_tracker.borrow_mut();
+        if is_handled {
+            r.unhandled = r.unhandled.saturating_sub(1);
+        } else {
+            r.unhandled += 1;
+            let msg = reason
+                .as_exception()
+                .and_then(|x| x.message())
+                .or_else(|| reason.as_string().and_then(|s| s.to_string().ok()))
+                .unwrap_or_else(|| format!("{reason:?}"));
+            if msg.contains("out of memory") {
+                r.oom = true;
+            }
+            r.first.get_or_insert(msg);
+        }
     })));
     let ctx = Context::builder()
         .with::<Eval>()
@@ -114,7 +141,7 @@ fn setup() -> rquickjs::Result<Js> {
         ctx.globals().set("__exec", native(exec)?)?;
         ctx.eval::<(), _>(PRELUDE)
     })?;
-    Ok(Js { rt, ctx, interrupts })
+    Ok(Js { rt, ctx, interrupts, rejections })
 }
 
 pub fn run(conn: &Connection, code: &str, args: &Json) -> Result<Json, String> {
@@ -122,8 +149,9 @@ pub fn run(conn: &Connection, code: &str, args: &Json) -> Result<Json, String> {
         if js.is_none() {
             *js = Some(setup().map_err(|e| format!("setting up JavaScript: {e}"))?);
         }
-        let Js { rt, ctx, interrupts } = js.as_ref().unwrap();
+        let Js { rt, ctx, interrupts, rejections } = js.as_ref().unwrap();
         interrupts.set(0);
+        *rejections.borrow_mut() = Rejections::default();
         CONN.set(conn);
         let result = ctx.with(|ctx| {
             let call = || -> rquickjs::Result<String> {
@@ -140,18 +168,32 @@ pub fn run(conn: &Connection, code: &str, args: &Json) -> Result<Json, String> {
                 e => e.to_string(),
             })
         });
-        while rt.is_job_pending() && rt.execute_pending_job().is_ok() {}
+        let mut job_err = None;
+        while rt.is_job_pending() {
+            if let Err(e) = rt.execute_pending_job() {
+                job_err = Some(e.to_string());
+                break;
+            }
+        }
         CONN.set(std::ptr::null());
+        let rej = rejections.take();
         // A context that ran out of operations or memory, or whose jobs failed, may be left in
         // a bad state.
         let exhausted = interrupts.get() > MAX_INTERRUPTS;
-        if exhausted || rt.is_job_pending() || result.as_ref().is_err_and(|e| e.contains("out of memory")) {
+        if exhausted || job_err.is_some() || rt.is_job_pending() || rej.oom || result.as_ref().is_err_and(|e| e.contains("out of memory")) {
             *js = None;
         }
         if exhausted {
             return Err("JavaScript exceeded its operation budget".into());
         }
-        serde_json::from_str(&result?).map_err(|e| e.to_string())
+        if let Some(err) = job_err {
+            return Err(format!("JavaScript job failed: {err}"));
+        }
+        let out = result?;
+        if rej.unhandled > 0 {
+            return Err(rej.first.unwrap_or_else(|| "unhandled promise rejection".into()));
+        }
+        serde_json::from_str(&out).map_err(|e| e.to_string())
     })
 }
 
@@ -218,6 +260,20 @@ mod tests {
         assert!(run(&c, "for (;;) {}", &Json::Null).unwrap_err().contains("budget"));
         assert!(run(&c, "const a = []; for (;;) a.push('x'.repeat(10000));", &Json::Null).is_err());
         assert_eq!(run(&c, "return db.query('SELECT sum(x) AS s FROM t')[0].s + args", &Json::from(1)).unwrap(), Json::from(4));
+    }
+
+    #[test]
+    fn promise_rejection_aborts_and_handled_rejection_commits() {
+        let c = conn();
+        // Unhandled rejection in a promise job must return Err (aborting the txn).
+        let err = run(&c, "Promise.resolve().then(() => { throw new Error('async_fail'); }); return 'ok';", &Json::Null).unwrap_err();
+        assert!(err.contains("async_fail"), "unexpected err: {err}");
+        // OOM inside a promise job must abort and rebuild the runtime cleanly.
+        let err = run(&c, "Promise.resolve().then(() => { const a = []; for (;;) a.push('x'.repeat(10000)); }); return 'ok';", &Json::Null).unwrap_err();
+        assert!(err.contains("out of memory"), "unexpected err: {err}");
+        // Handled rejection (.catch) must NOT fail the transaction, and VM must work after OOM.
+        let ok = run(&c, "Promise.reject(new Error('ignored')).catch(() => {}); return db.query('SELECT sum(x) AS s FROM t')[0].s;", &Json::Null).unwrap();
+        assert_eq!(ok, Json::from(3));
     }
 
     #[test]
