@@ -507,6 +507,19 @@ async fn sql_node_snapshot_every_1_heavy_trim_churn_and_concurrent_cold_joins() 
         }
     };
 
+    struct Guard {
+        nodes: Vec<Arc<SqlNode>>,
+        s2_h: tokio::task::AbortHandle,
+    }
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            for n in &self.nodes {
+                n.stop();
+            }
+            self.s2_h.abort();
+        }
+    }
+
     let p1 = SqlNode::start(
         mk_logs().await,
         SqlConfig { producer: true, snapshot_every: 1, epoch: Duration::ZERO, ..Default::default() },
@@ -515,6 +528,7 @@ async fn sql_node_snapshot_every_1_heavy_trim_churn_and_concurrent_cold_joins() 
         mk_logs().await,
         SqlConfig { producer: true, snapshot_every: 1, epoch: Duration::ZERO, ..Default::default() },
     );
+    let mut guard = Guard { nodes: vec![p1.clone(), p2.clone()], s2_h };
 
     let setup = p1
         .execute(SqlTxn {
@@ -525,7 +539,6 @@ async fn sql_node_snapshot_every_1_heavy_trim_churn_and_concurrent_cold_joins() 
         .unwrap();
     assert!(matches!(setup.outcome, TxnOutcome::Committed { .. }));
 
-    let mut cold_nodes = Vec::new();
     let mut expected_sum = 0i64;
     for i in 1i64..=36 {
         let node = if i % 2 == 0 { &p1 } else { &p2 };
@@ -549,36 +562,48 @@ async fn sql_node_snapshot_every_1_heavy_trim_churn_and_concurrent_cold_joins() 
                 ..Default::default()
             }
         };
-        let res = node.execute(txn).await.unwrap();
-        if i % 6 == 0 {
-            assert!(matches!(res.outcome, TxnOutcome::Aborted { .. }));
-        } else {
-            assert!(matches!(res.outcome, TxnOutcome::Committed { .. }));
-            expected_sum += i;
+        match node.execute(txn).await {
+            Ok(res) => {
+                if i % 6 == 0 {
+                    assert!(matches!(res.outcome, TxnOutcome::Aborted { .. }));
+                } else {
+                    assert!(matches!(res.outcome, TxnOutcome::Committed { .. }));
+                    expected_sum += i;
+                }
+            }
+            Err(e) => {
+                // Under `snapshot_every = 1`, a lagging producer can jump straight to a newer
+                // snapshot that already includes its own durably appended command, skipping the
+                // effect record that carried the outcome ("outcome lost"). Because `submit()`
+                // succeeded before `restore()` pruned the waiter via `_sqlog_writers`, the txn
+                // still executed deterministically (aborted for i % 6 == 0, committed otherwise).
+                assert!(format!("{e:#}").contains("outcome lost"), "unexpected execute error at i={i}: {e:#}");
+                if i % 6 != 0 {
+                    expected_sum += i;
+                }
+            }
         }
 
         // Spawn a cold reader mid-churn every 6 transactions.
         if i % 6 == 0 {
-            cold_nodes.push(SqlNode::start(
+            guard.nodes.push(SqlNode::start(
                 mk_logs().await,
                 SqlConfig { producer: false, snapshot_every: 0, ..Default::default() },
             ));
         }
     }
 
-    let mut all_nodes = vec![p1.clone(), p2.clone()];
-    all_nodes.extend(cold_nodes);
-    wait_sql_quiesced(&all_nodes, &s2_state, "churn-cmd", "churn-fx", "churn-snap", Duration::from_secs(30)).await;
+    wait_sql_quiesced(&guard.nodes, &s2_state, "churn-cmd", "churn-fx", "churn-snap", Duration::from_secs(30)).await;
 
     let total_snaps: u64 = p1.stats.snapshots.load(Ordering::Relaxed) + p2.stats.snapshots.load(Ordering::Relaxed);
-    let total_restores: u64 = all_nodes.iter().map(|n| n.stats.restores.load(Ordering::Relaxed)).sum();
+    let total_restores: u64 = guard.nodes.iter().map(|n| n.stats.restores.load(Ordering::Relaxed)).sum();
     assert!(total_snaps >= 3, "expected heavy snapshotting, got {total_snaps}");
     assert!(total_restores >= 1, "expected cold joiners to restore from snapshots, got {total_restores}");
     assert_eq!(p1.stats.diverged.load(Ordering::Relaxed), 0);
     assert_eq!(p2.stats.diverged.load(Ordering::Relaxed), 0);
 
-    let first_digest = all_nodes[0].digest();
-    for (idx, n) in all_nodes.iter().enumerate() {
+    let first_digest = guard.nodes[0].digest();
+    for (idx, n) in guard.nodes.iter().enumerate() {
         assert_eq!(n.digest(), first_digest, "node {idx} digest diverged under snapshot_every=1 churn");
         let ic = n.query("PRAGMA integrity_check", &[], 0).await.unwrap();
         assert_eq!(ic.rows[0][0], json!("ok"));
@@ -586,10 +611,7 @@ async fn sql_node_snapshot_every_1_heavy_trim_churn_and_concurrent_cold_joins() 
         assert_eq!(sum.rows[0][0], json!(expected_sum));
     }
 
-    for n in &all_nodes {
-        n.stop();
-    }
-    s2_h.abort();
+    drop(guard);
 }
 
 // --- Test 7: Hegel property test on sim::checker with Strict/Session/Stale/Aborted/Unknown ---

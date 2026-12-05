@@ -154,28 +154,46 @@ fn sql_post_commit_append_errors_dedup_and_fx_recovery_under_netem() {
             snap: connect_s2(&p_reader.http_endpoint(), "snap").await,
         };
 
+        struct StopSqlOnDrop(Vec<Arc<SqlNode>>);
+        impl Drop for StopSqlOnDrop {
+            fn drop(&mut self) {
+                for n in &self.0 {
+                    n.stop();
+                }
+            }
+        }
+        let mut guard = StopSqlOnDrop(Vec::new());
+
         let p0_cfg = SqlConfig { producer: true, snapshot_every: 6, epoch: Duration::from_millis(5), ..Default::default() };
         let p1_cfg = SqlConfig { producer: true, snapshot_every: 0, epoch: Duration::from_millis(5), ..Default::default() };
         let prod0 = SqlNode::start(p0_logs, p0_cfg);
-        let prod1 = SqlNode::start(p1_logs, p1_cfg);
+        guard.0.push(prod0.clone());
         let writer = SqlNode::start(
             writer_logs,
             SqlConfig { producer: false, snapshot_every: 0, epoch: Duration::from_millis(2), ..Default::default() },
         );
+        guard.0.push(writer.clone());
         let reader = SqlNode::start(
             reader_logs,
             SqlConfig { producer: false, snapshot_every: 0, epoch: Duration::from_millis(2), ..Default::default() },
         );
+        guard.0.push(reader.clone());
 
-        // Setup table (this itself triggers the first post-commit cmd drop & duplicate batch!).
+        // Setup table with prod0 as the sole producer so prod0 deterministically wins the first
+        // conditional `fx` append and exercises post-commit `fx` drop recovery on its own (this
+        // also triggers the first post-commit `cmd` drop & duplicate batch on `writer_cmd`).
         let setup = writer
             .execute(sql_txn(vec![
                 ("CREATE TABLE ctr(id INTEGER PRIMARY KEY, n INTEGER NOT NULL)", vec![]),
                 ("INSERT INTO ctr VALUES (1, 0)", vec![]),
             ]))
             .await
-            .expect("setup must succeed despite post-commit cmd drop");
+            .expect("setup must succeed despite post-commit cmd/fx drops");
         assert!(matches!(setup.outcome, TxnOutcome::Committed { .. }), "setup failed: {:?}", setup.outcome);
+
+        // Now bring up a second competing producer (`prod1`) for the main increment workload.
+        let prod1 = SqlNode::start(p1_logs, p1_cfg);
+        guard.0.push(prod1.clone());
 
         // Execute 18 sequential increments through `writer`. Because `writer_cmd` injects 4
         // post-commit drops (so 4 CmdBatches land TWICE on `cmd`!), `_sqlog_writers` MUST
@@ -251,6 +269,7 @@ fn sql_post_commit_append_errors_dedup_and_fx_recovery_under_netem() {
             late_logs,
             SqlConfig { producer: false, snapshot_every: 0, epoch: Duration::from_millis(2), ..Default::default() },
         );
+        guard.0.push(late.clone());
         let all = [prod0.clone(), prod1.clone(), writer.clone(), reader.clone(), late.clone()];
         for n in &all {
             n.wait_cmd(barrier.cmd_seq + 1).await;
@@ -268,9 +287,7 @@ fn sql_post_commit_append_errors_dedup_and_fx_recovery_under_netem() {
             assert_eq!(ic.rows, vec![vec![json!("ok")]]);
         }
 
-        for n in all {
-            n.stop();
-        }
+        drop(guard);
         for p in [p_prod0, p_prod1, p_writer, p_reader] {
             p.shutdown();
         }

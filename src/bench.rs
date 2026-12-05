@@ -69,7 +69,7 @@ pub async fn run(make_log: impl AsyncFn() -> anyhow::Result<Arc<dyn Log>>, cfg: 
     let clients = (0..cfg.clients).map(|c| {
         let w = writers[c % writers.len()].clone();
         let accounts = cfg.accounts;
-        tokio::spawn(async move {
+        async move {
             let mut lat = Vec::new();
             let (mut aborted, mut errors) = (0u64, 0u64);
             while Instant::now() < deadline {
@@ -89,12 +89,11 @@ pub async fn run(make_log: impl AsyncFn() -> anyhow::Result<Arc<dyn Log>>, cfg: 
                 }
             }
             (lat, aborted, errors)
-        })
+        }
     });
     let mut lat = Vec::new();
     let (mut aborted, mut errors) = (0u64, 0u64);
-    for h in futures_join_all(clients).await {
-        let (l, a, e) = h?;
+    for (l, a, e) in futures_join_all(clients).await {
         lat.extend(l);
         aborted += a;
         errors += e;
@@ -156,12 +155,21 @@ pub(crate) fn account(i: usize) -> String {
     format!("acct/{i:06}")
 }
 
-async fn futures_join_all<F: Future>(fs: impl IntoIterator<Item = F>) -> Vec<F::Output>
+async fn futures_join_all<F>(fs: impl IntoIterator<Item = F>) -> Vec<F::Output>
 where
-    F: Send + 'static,
+    F: Future + Send + 'static,
     F::Output: Send + 'static,
 {
+    struct AbortOnDrop(Vec<tokio::task::AbortHandle>);
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            for h in &self.0 {
+                h.abort();
+            }
+        }
+    }
     let handles: Vec<_> = fs.into_iter().map(tokio::spawn).collect();
+    let _abort = AbortOnDrop(handles.iter().map(|h| h.abort_handle()).collect());
     let mut out = Vec::with_capacity(handles.len());
     for h in handles {
         out.push(h.await.expect("task panicked"));
