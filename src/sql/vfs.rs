@@ -724,4 +724,156 @@ mod tests {
             assert_eq!(s.page_at(2, 4).unwrap()[0], 0x22);
         }
     }
+
+    #[test]
+    fn page_store_mvcc_and_tombstone_gc_props() {
+        use hegel::generators as gs;
+
+        hegel::Hegel::new(|tc| {
+            let primary = PageStore::new();
+            let follower = PageStore::new();
+            let mut ref_committed: Vec<u8> = Vec::new();
+            let mut ref_pending: Vec<u8> = Vec::new();
+            let mut history: BTreeMap<u64, Vec<u8>> = BTreeMap::from([(0, Vec::new())]);
+            let mut pins: Vec<u64> = Vec::new();
+
+            let flatten = |pages: &[Page]| -> Vec<u8> {
+                let mut out = Vec::with_capacity(pages.len() * PAGE_SIZE);
+                for p in pages {
+                    out.extend_from_slice(p);
+                }
+                out
+            };
+
+            let steps = tc.draw(gs::integers::<usize>().min_value(1).max_value(35));
+            for step in 0..steps {
+                let op = tc.draw(gs::integers::<u8>().min_value(0).max_value(6));
+                match op {
+                    0 | 1 => {
+                        // Aligned or unaligned write, potentially crossing multiple page boundaries.
+                        let offset = tc.draw(gs::integers::<usize>().min_value(0).max_value(7 * PAGE_SIZE + 123));
+                        let len = tc.draw(gs::integers::<usize>().min_value(1).max_value(2 * PAGE_SIZE + 37));
+                        let fill = tc.draw(gs::integers::<u8>().min_value(1).max_value(255));
+                        let data: Vec<u8> = (0..len).map(|i| fill.wrapping_add((i % 251) as u8)).collect();
+
+                        primary.write(offset, &data);
+                        let end_pages = (offset + len).div_ceil(PAGE_SIZE);
+                        let new_byte_len = ref_pending.len().max(end_pages * PAGE_SIZE);
+                        ref_pending.resize(new_byte_len, 0);
+                        ref_pending[offset..offset + len].copy_from_slice(&data);
+
+                        // Verify Exec view sees pending bytes while Latest still sees committed.
+                        let mut got_exec = vec![0xAA; ref_pending.len()];
+                        assert!(primary.read(View::Exec, 0, &mut got_exec));
+                        assert_eq!(got_exec, ref_pending, "step {step}: Exec read mismatch after write");
+                        let mut got_latest = vec![0xBB; ref_committed.len()];
+                        assert!(primary.read(View::Latest, 0, &mut got_latest));
+                        assert_eq!(got_latest, ref_committed, "step {step}: Latest leaked pending write");
+                    }
+                    2 => {
+                        // Truncate (shrink or grow) in the pending overlay.
+                        let pages = tc.draw(gs::integers::<u32>().min_value(0).max_value(8));
+                        primary.truncate(pages);
+                        ref_pending.resize(pages as usize * PAGE_SIZE, 0);
+
+                        assert_eq!(primary.file_size(View::Exec), ref_pending.len() as u64);
+                        let mut got = vec![0xCC; ref_pending.len()];
+                        assert!(primary.read(View::Exec, 0, &mut got));
+                        assert_eq!(got, ref_pending, "step {step}: Exec read mismatch after truncate({pages})");
+                    }
+                    3 => {
+                        // Discard pending overlay.
+                        primary.discard_pending();
+                        ref_pending = ref_committed.clone();
+                        assert_eq!(primary.file_size(View::Exec), ref_committed.len() as u64);
+                    }
+                    4 => {
+                        // Commit pending on primary, install exported pending diff on follower.
+                        let (diff, size) = primary.pending();
+                        let v1 = primary.commit_pending();
+                        let v2 = follower.install(diff, size);
+                        assert_eq!(v1, v2);
+                        ref_committed = ref_pending.clone();
+                        history.insert(v1, ref_committed.clone());
+
+                        assert_eq!(primary.digest(), follower.digest(), "step {step}: primary/follower digest mismatch");
+                        assert_eq!(flatten(&primary.capture()), ref_committed, "step {step}: primary capture mismatch");
+                        assert_eq!(flatten(&follower.capture()), ref_committed, "step {step}: follower capture mismatch");
+                    }
+                    5 => {
+                        // Pin or unpin a snapshot version.
+                        if pins.is_empty() || tc.draw(gs::booleans()) {
+                            let vp = primary.pin();
+                            let vf = follower.pin();
+                            assert_eq!(vp, vf);
+                            pins.push(vp);
+                        } else {
+                            let idx = tc.draw(gs::integers::<usize>().min_value(0).max_value(pins.len() - 1));
+                            let v = pins.swap_remove(idx);
+                            primary.unpin(v);
+                            follower.unpin(v);
+                        }
+                    }
+                    _ => {
+                        // Snapshot jump via install_at (discarding pending overlay first, matching SqlNode::restore).
+                        primary.discard_pending();
+                        let snap_pages_n = tc.draw(gs::integers::<u32>().min_value(0).max_value(6));
+                        let jump = tc.draw(gs::integers::<u64>().min_value(1).max_value(5));
+                        let target_v = primary.latest() + jump;
+                        let mut snap_pages = Vec::with_capacity(snap_pages_n as usize);
+                        let mut snap_bytes = Vec::with_capacity(snap_pages_n as usize * PAGE_SIZE);
+                        for pg in 1..=snap_pages_n {
+                            let b = tc.draw(gs::integers::<u8>());
+                            let page: Page = vec![b; PAGE_SIZE].into();
+                            snap_bytes.extend_from_slice(&page);
+                            snap_pages.push((pg, page));
+                        }
+                        assert_eq!(primary.install_at(target_v, snap_pages.clone(), snap_pages_n), target_v);
+                        assert_eq!(follower.install_at(target_v, snap_pages, snap_pages_n), target_v);
+                        ref_committed = snap_bytes;
+                        ref_pending = ref_committed.clone();
+                        history.insert(target_v, ref_committed.clone());
+
+                        assert_eq!(primary.digest(), follower.digest());
+                        assert_eq!(flatten(&primary.capture()), ref_committed);
+                    }
+                }
+
+                // Every active pinned snapshot must continue reading its exact historical bytes,
+                // and an out-of-bounds read must return false with zero-filled tail.
+                for &pv in &pins {
+                    let expected = &history[&pv];
+                    let mut pbuf = vec![0x55; expected.len() + 64];
+                    let mut fbuf = vec![0x55; expected.len() + 64];
+                    assert!(!primary.read(View::Pin(pv), 0, &mut pbuf));
+                    assert!(!follower.read(View::Pin(pv), 0, &mut fbuf));
+                    assert_eq!(&pbuf[..expected.len()], expected.as_slice(), "step {step}: primary pin {pv} corrupted");
+                    assert_eq!(&fbuf[..expected.len()], expected.as_slice(), "step {step}: follower pin {pv} corrupted");
+                    assert!(pbuf[expected.len()..].iter().all(|&b| b == 0));
+                    assert!(fbuf[expected.len()..].iter().all(|&b| b == 0));
+                }
+            }
+
+            // Drop all pins, commit one final version, and assert full tombstone reclamation.
+            for pv in pins.drain(..) {
+                primary.unpin(pv);
+                follower.unpin(pv);
+            }
+            let (diff, size) = primary.pending();
+            primary.commit_pending();
+            follower.install(diff, size);
+            for (label, store) in [("primary", &primary), ("follower", &follower)] {
+                let s = store.inner.lock().unwrap();
+                assert!(s.tombstones.is_empty(), "{label}: tombstones leaked after unpin: {:?}", s.tombstones);
+                assert!(
+                    s.versions.len() <= s.size_at(s.latest) as usize,
+                    "{label}: versions map ({}) exceeds latest size ({})",
+                    s.versions.len(),
+                    s.size_at(s.latest),
+                );
+            }
+        })
+        .settings(hegel::Settings::new().test_cases(80))
+        .run();
+    }
 }

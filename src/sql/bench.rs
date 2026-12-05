@@ -216,6 +216,7 @@ pub async fn run(
             break digests;
         }
     };
+    let diverged: u64 = nodes.iter().map(|(_, n)| n.stats.diverged.load(Relaxed)).sum();
     let same = digests.windows(2).all(|w| w[0] == w[1]);
     let (_, last) = nodes.last().unwrap();
     let check = last.query("PRAGMA integrity_check", &[], 0).await?;
@@ -224,13 +225,13 @@ pub async fn run(
     let integrity = check.rows.first().and_then(|r| r[0].as_str()) == Some("ok");
     let conserved = count == cfg.accounts as i64 && total == cfg.accounts as i64 * INITIAL_BALANCE;
     println!(
-        "digests {} ({:016x}); integrity_check {}; {count} accounts, total {total} {}",
+        "digests {} ({:016x}); integrity_check {}; {count} accounts, total {total} {}; diverged {diverged}",
         if same { "identical" } else { "DIFFER" },
         digests[0],
         if integrity { "ok" } else { "FAILED" },
         if conserved { "ok" } else { "WRONG" }
     );
-    let ok = same && integrity && conserved;
+    let ok = same && integrity && conserved && diverged == 0;
     println!("{}", if ok { "PASS" } else { "FAIL" });
     Ok(ok)
 }
