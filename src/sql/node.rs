@@ -1017,10 +1017,18 @@ fn authorize(ctx: AuthContext<'_>) -> Authorization {
     }
     let internal = |t: &str| t.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("_sqlog_"));
     match ctx.action {
-        // FTS5 internally queries `PRAGMA data_version` on `main` to check its shadow-table cache;
-        // executor connections never observe external writes in place, so its value is deterministic.
+        // FTS5 internally queries `PRAGMA data_version` on `main` to check its shadow-table cache,
+        // and `ALTER TABLE ... ADD COLUMN` on STRICT/CHECK tables internally runs
+        // `PRAGMA quick_check(table)` on `main` to validate existing rows; both are read-only and
+        // deterministic on executor connections.
         Pragma { pragma_name, pragma_value: None }
             if pragma_name.eq_ignore_ascii_case("data_version")
+                && ctx.database_name.is_none_or(|d| d.eq_ignore_ascii_case("main")) =>
+        {
+            Authorization::Allow
+        }
+        Pragma { pragma_name, .. }
+            if pragma_name.eq_ignore_ascii_case("quick_check")
                 && ctx.database_name.is_none_or(|d| d.eq_ignore_ascii_case("main")) =>
         {
             Authorization::Allow

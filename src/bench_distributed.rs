@@ -229,6 +229,28 @@ struct Session {
     baseline: Metrics,
 }
 
+/// Transitions `Phase::Busy` to `Phase::Failed` if a stage future is dropped (e.g. client disconnect).
+struct StageGuard<'a> {
+    session: &'a Mutex<Session>,
+    armed: bool,
+}
+
+impl StageGuard<'_> {
+    fn finish<T>(mut self, result: anyhow::Result<T>, next: Phase) -> anyhow::Result<T> {
+        self.armed = false;
+        self.session.lock().unwrap().phase = if result.is_ok() { next } else { Phase::Failed };
+        result
+    }
+}
+
+impl Drop for StageGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.session.lock().unwrap().phase = Phase::Failed;
+        }
+    }
+}
+
 pub struct Worker {
     node: Arc<Node>,
     identity: Identity,
@@ -271,31 +293,27 @@ impl Worker {
         }
     }
 
-    fn begin(&self, run_id: u64, allowed: &[Phase]) -> anyhow::Result<Prepare> {
+    fn begin(&self, run_id: u64, allowed: &[Phase]) -> anyhow::Result<(Prepare, StageGuard<'_>)> {
         let mut session = self.session.lock().unwrap();
         ensure!(allowed.contains(&session.phase), "phase {:?} does not permit this request", session.phase);
         let prepared = session.prepared.clone().context("not prepared")?;
         ensure!(prepared.run_id == run_id, "run identity mismatch");
         session.phase = Phase::Busy;
-        Ok(prepared)
-    }
-
-    fn finish<T>(&self, result: anyhow::Result<T>, next: Phase) -> anyhow::Result<T> {
-        self.session.lock().unwrap().phase = if result.is_ok() { next } else { Phase::Failed };
-        result
+        Ok((prepared, StageGuard { session: &self.session, armed: true }))
     }
 
     async fn prepare(&self, request: Prepare) -> anyhow::Result<Info> {
         valid_accounts(request.accounts)?;
         ensure!(request.node_id == self.node.id && request.identity == self.identity, "worker identity mismatch");
-        {
+        let stage = {
             let mut session = self.session.lock().unwrap();
             ensure!(session.phase == Phase::Fresh, "worker already used or busy");
             session.prepared = Some(request);
             session.phase = Phase::Busy;
-        }
+            StageGuard { session: &self.session, armed: true }
+        };
         let result = bounded(self.node.ensure_empty_log()).await;
-        self.finish(result, Phase::Prepared)?;
+        stage.finish(result, Phase::Prepared)?;
         Ok(self.info())
     }
 
@@ -304,7 +322,7 @@ impl Worker {
             let session = self.session.lock().unwrap();
             ensure!(session.prepared.as_ref().is_some_and(|p| p.seed_node == self.node.id), "only the selected seed worker may seed");
         }
-        let prepared = self.begin(request.run_id, &[Phase::Prepared])?;
+        let (prepared, stage) = self.begin(request.run_id, &[Phase::Prepared])?;
         let result = bounded(async {
             self.node.ensure_empty_log().await?;
             let mut tasks = JoinSet::new();
@@ -321,11 +339,11 @@ impl Worker {
             ensure!(snapshot.accounts_valid && snapshot.initial_balances && snapshot.txns_applied == prepared.accounts as u64, "seed verification failed");
             Ok(snapshot)
         }).await;
-        self.finish(result, Phase::Seeded)
+        stage.finish(result, Phase::Seeded)
     }
 
     async fn seeded(&self, request: Barrier) -> anyhow::Result<Snapshot> {
-        let prepared = self.begin(request.run_id, &[Phase::Prepared, Phase::Seeded])?;
+        let (prepared, stage) = self.begin(request.run_id, &[Phase::Prepared, Phase::Seeded])?;
         let result = bounded(async {
             ensure!(request.next_seq > 0, "seed barrier must be nonzero");
             self.node.wait_applied(request.next_seq).await;
@@ -337,7 +355,7 @@ impl Worker {
         if result.is_ok() {
             self.session.lock().unwrap().baseline = Metrics::read(&self.node);
         }
-        self.finish(result, Phase::Ready)
+        stage.finish(result, Phase::Ready)
     }
 
     async fn run(&self, request: RunRequest) -> anyhow::Result<RunResult> {
@@ -347,7 +365,7 @@ impl Worker {
         ensure!(request.start_unix_ms > now, "run start is late");
         ensure!(request.start_unix_ms - now <= 60_000, "run start is too far in the future");
         let start = Instant::now() + Duration::from_millis(request.start_unix_ms - now);
-        let prepared = self.begin(request.run_id, &[Phase::Ready])?;
+        let (prepared, stage) = self.begin(request.run_id, &[Phase::Ready])?;
         let result = timeout(
             Duration::from_millis(request.start_unix_ms - now + request.duration_ms) + STAGE_TIMEOUT,
             async {
@@ -365,16 +383,16 @@ impl Worker {
                 })
             },
         ).await.context("load/drain timed out").and_then(|r| r);
-        self.finish(result, Phase::Ran)
+        stage.finish(result, Phase::Ran)
     }
 
     async fn verify(&self, request: Barrier) -> anyhow::Result<Snapshot> {
-        let prepared = self.begin(request.run_id, &[Phase::Ran])?;
+        let (prepared, stage) = self.begin(request.run_id, &[Phase::Ran])?;
         let result = bounded(async {
             self.node.wait_applied(request.next_seq).await;
             Ok(self.snapshot(prepared.accounts))
         }).await;
-        self.finish(result, Phase::Verified)
+        stage.finish(result, Phase::Verified)
     }
 
     fn snapshot(&self, accounts: usize) -> Snapshot {
@@ -535,7 +553,16 @@ impl Remote {
 async fn parallel<T: Send + 'static>(
     futures: impl IntoIterator<Item = impl Future<Output = anyhow::Result<T>> + Send + 'static>,
 ) -> anyhow::Result<Vec<T>> {
+    struct AbortOnDrop(Vec<tokio::task::AbortHandle>);
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            for h in &self.0 {
+                h.abort();
+            }
+        }
+    }
     let handles: Vec<_> = futures.into_iter().map(tokio::spawn).collect();
+    let _abort = AbortOnDrop(handles.iter().map(|h| h.abort_handle()).collect());
     let mut results = Vec::new();
     let mut error = None;
     // Await every peer even when one fails: no detached run or partial result is a success.

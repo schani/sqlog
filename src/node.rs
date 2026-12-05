@@ -61,6 +61,7 @@ pub struct Stats {
 }
 
 type Pending = (Proc, oneshot::Sender<anyhow::Result<TxnResult>>);
+type OwnOutcomes = std::sync::Mutex<HashMap<u64, Option<(u64, Vec<Outcome>)>>>;
 
 pub struct Node {
     pub id: u64,
@@ -72,8 +73,8 @@ pub struct Node {
     applied: watch::Sender<u64>,
     submit: mpsc::UnboundedSender<Pending>,
     batch_no: AtomicU64,
-    /// Outcomes of this node's batches, by batch number, with the seq they were applied at.
-    own_outcomes: std::sync::Mutex<HashMap<u64, (u64, Vec<Outcome>)>>,
+    /// Outcomes of this node's in-flight batches, by batch number, with the seq they were applied at.
+    own_outcomes: OwnOutcomes,
     tasks: std::sync::Mutex<Vec<AbortHandle>>,
     pub stats: Stats,
 }
@@ -169,8 +170,10 @@ impl Node {
             if r.seq > state.next_seq {
                 break;
             }
-            if let Some(a) = state.apply(r.seq, &r.body).filter(|a| a.writer == self.id) {
-                self.own_outcomes.lock().unwrap().insert(a.batch_no, (r.seq, a.outcomes));
+            if let Some(a) = state.apply(r.seq, &r.body).filter(|a| a.writer == self.id)
+                && let Some(slot) = self.own_outcomes.lock().unwrap().get_mut(&a.batch_no)
+            {
+                *slot = Some((r.seq, a.outcomes));
             }
         }
         let next = state.next_seq;
@@ -239,6 +242,20 @@ impl Node {
         let n = procs.len() as u64;
         let batch_no = self.batch_no.fetch_add(1, Relaxed) + 1;
         let body = Bytes::from(Batch { writer: self.id, batch_no, txns: procs }.encode());
+        // Registered before appending so tail_loop / catch_up can capture its outcome, and
+        // removed on every exit path (including retry exhaustion or stop()) so ghost batches
+        // that land after commit() gives up never leak entries in `own_outcomes`.
+        struct OutcomeGuard<'a> {
+            map: &'a OwnOutcomes,
+            batch_no: u64,
+        }
+        impl Drop for OutcomeGuard<'_> {
+            fn drop(&mut self) {
+                self.map.lock().unwrap().remove(&self.batch_no);
+            }
+        }
+        self.own_outcomes.lock().unwrap().insert(batch_no, None);
+        let outcome_guard = OutcomeGuard { map: &self.own_outcomes, batch_no };
         // A conditional append targets the tail we have applied up to, so nothing may be
         // applied while it is in flight. An unconditional one is ordered by the log alone.
         let conditional = self.config.append == AppendMode::Conditional;
@@ -281,7 +298,9 @@ impl Node {
         }
         self.apply(&[Record { seq, body, command: false }]);
         drop(guard);
-        let Some((seq, outcomes)) = self.own_outcomes.lock().unwrap().remove(&batch_no) else {
+        let outcome = self.own_outcomes.lock().unwrap().remove(&batch_no).flatten();
+        drop(outcome_guard);
+        let Some((seq, outcomes)) = outcome else {
             return fail(waiters, &anyhow!("batch {batch_no} was not applied"));
         };
         for (w, outcome) in waiters.into_iter().zip(outcomes) {

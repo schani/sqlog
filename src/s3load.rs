@@ -246,7 +246,7 @@ async fn drive(a: &Args, host: &str, store: Option<&dyn Store>, id: usize, t0: I
             } else {
                 t.ok += a.pipeline as u64;
             }
-            t.lat.extend(std::iter::repeat_n((done - start).as_micros() as u32, a.pipeline));
+            t.lat.extend(std::iter::repeat_n((done - start).as_micros().min(u32::MAX as u128) as u32, a.pipeline));
         }
         i += 1;
     }
