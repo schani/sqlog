@@ -190,9 +190,11 @@ pub fn run(conn: &Connection, code: &str, args: &Json) -> Result<Json, String> {
         // A context that ran out of operations or memory, or whose jobs failed, may be left in
         // a bad state. QuickJS can throw/reject with JS_NULL when allocating an Error itself OOMs.
         let exhausted = interrupts.get() > MAX_INTERRUPTS || jobs > MAX_JOBS;
-        let high_mem = (rt.memory_usage().malloc_size as usize) >= MAX_MEMORY / 2;
-        let oom = rej.oom || result.as_ref().is_err_and(|e| e.contains("out of memory")) || (high_mem && (result.is_err() || rej.unhandled > 0));
-        if exhausted || job_err.is_some() || rt.is_job_pending() || oom || high_mem {
+        let failed = result.is_err() || rej.unhandled > 0;
+        let oom = rej.oom
+            || result.as_ref().is_err_and(|e| e.contains("out of memory"))
+            || (failed && (rt.memory_usage().malloc_size as usize) >= MAX_MEMORY / 2);
+        if exhausted || job_err.is_some() || rt.is_job_pending() || oom {
             *js = None;
         }
         if exhausted {

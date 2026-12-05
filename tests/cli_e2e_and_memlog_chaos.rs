@@ -259,13 +259,19 @@ async fn cli_s3_mem_standalone_process_interop() {
         }
     }
 
-    // Wait for every command to resolve on the object_store reader.
+    // Wait for every command to resolve on both reader and producer (reader connects directly,
+    // so it can observe an effect before producer's PUT response finishes traversing NetEm).
     let mut results = Vec::new();
     for name in &names {
         let out = tokio::time::timeout(Duration::from_secs(10), reader.wait_outcome(name))
             .await
             .expect("reader timed out waiting for s3-mem outcome")
             .unwrap();
+        let prod_out = tokio::time::timeout(Duration::from_secs(10), producer.wait_outcome(name))
+            .await
+            .expect("producer timed out waiting for s3-mem outcome")
+            .unwrap();
+        assert_eq!(out, prod_out, "reader and producer disagreed on outcome for {name}");
         match out {
             S3Outcome::Ran(bytes) => results.push(u64::from_le_bytes(bytes.try_into().unwrap())),
             S3Outcome::Dead => panic!("command {name} unexpectedly dead"),

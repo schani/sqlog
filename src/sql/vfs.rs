@@ -6,7 +6,7 @@
 //! latest version when SQLite takes its shared lock, so a read transaction sees one version
 //! even while new ones are installed.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::ptr;
 use std::sync::{Arc, LazyLock, Mutex, Once};
@@ -23,6 +23,8 @@ struct Inner {
     /// Page number (1-based) to versions, ascending. `None` is a tombstone written when a
     /// page is truncated, so regrowing never resurrects pre-truncate bytes.
     versions: HashMap<u32, Vec<(u64, Option<Page>)>>,
+    /// Pages whose `versions` entry currently holds a tombstone; empty unless a shrink occurred.
+    tombstones: HashSet<u32>,
     /// Database size in pages per version, ascending.
     sizes: Vec<(u64, u32)>,
     latest: u64,
@@ -85,6 +87,7 @@ impl PageStore {
         Arc::new(Self {
             inner: Mutex::new(Inner {
                 versions: HashMap::new(),
+                tombstones: HashSet::new(),
                 sizes: vec![(0, 0)],
                 latest: 0,
                 pending: HashMap::new(),
@@ -225,8 +228,7 @@ impl PageStore {
     /// Commits the pending overlay as the next version.
     pub fn commit_pending(&self) -> u64 {
         let mut s = self.inner.lock().unwrap();
-        let mut pages: Vec<_> = s.pending.drain().collect();
-        pages.sort_by_key(|(p, _)| *p);
+        let pages: Vec<_> = s.pending.drain().collect();
         let size = s.pending_size.take().unwrap_or_else(|| s.size_at(s.latest));
         let min_size = s.pending_min_size.take();
         let v = s.latest + 1;
@@ -248,25 +250,43 @@ impl PageStore {
 
     fn install_locked(s: &mut Inner, v: u64, pages: Vec<(u32, Page)>, size: u32, min_size: Option<u32>) -> u64 {
         assert!(v > s.latest, "version {v} is not past {}", s.latest);
+        let prev_size = s.size_at(s.latest);
         s.latest = v;
         s.sizes.push((v, size));
         let floor = s.pins.keys().next().copied().unwrap_or(v).min(v);
         let truncate_above = min_size.map_or(size, |m| m.min(size));
         for (pgno, page) in pages {
             if pgno <= size {
-                s.versions.entry(pgno).or_default().push((v, Some(page)));
+                let vs = s.versions.entry(pgno).or_default();
+                vs.push((v, Some(page)));
+                let keep_from = vs.partition_point(|(ver, _)| *ver <= floor).saturating_sub(1);
+                vs.drain(..keep_from);
             }
         }
-        // Any existing page past `truncate_above` not rewritten in `v` becomes a tombstone,
-        // and entries with no remaining pinned or live versions are reclaimed.
-        s.versions.retain(|&pgno, vs| {
-            if pgno > truncate_above && vs.last().is_some_and(|(ver, p)| *ver < v && p.is_some()) {
-                vs.push((v, None));
+        // Only scan the truncated tail when the database actually shrank.
+        if truncate_above < prev_size {
+            for pgno in (truncate_above + 1)..=prev_size {
+                if let Some(vs) = s.versions.get_mut(&pgno)
+                    && vs.last().is_some_and(|(ver, p)| *ver < v && p.is_some())
+                {
+                    vs.push((v, None));
+                    s.tombstones.insert(pgno);
+                }
             }
-            let keep_from = vs.partition_point(|(ver, _)| *ver <= floor).saturating_sub(1);
-            vs.drain(..keep_from);
-            !(vs.len() == 1 && vs[0].1.is_none())
-        });
+        }
+        // Reclaim tombstoned pages once no pinned snapshot can see older versions.
+        if !s.tombstones.is_empty() {
+            s.tombstones.retain(|&pgno| {
+                let Some(vs) = s.versions.get_mut(&pgno) else { return false };
+                let keep_from = vs.partition_point(|(ver, _)| *ver <= floor).saturating_sub(1);
+                vs.drain(..keep_from);
+                if vs.len() == 1 && vs[0].1.is_none() {
+                    s.versions.remove(&pgno);
+                    return false;
+                }
+                vs.iter().any(|(_, p)| p.is_none())
+            });
+        }
         let keep_from = s.sizes.partition_point(|(ver, _)| *ver <= floor).saturating_sub(1);
         s.sizes.drain(..keep_from);
         v
@@ -660,5 +680,43 @@ mod tests {
             reads += 1;
         }
         writer.join().unwrap();
+    }
+
+    #[test]
+    fn tombstones_reclaimed_after_pin_release() {
+        let store = PageStore::new();
+        let page = |b: u8| -> Page { vec![b; PAGE_SIZE].into() };
+
+        // Version 1: 4 pages.
+        store.install((1..=4).map(|p| (p, page(p as u8))).collect(), 4);
+        assert!(store.inner.lock().unwrap().tombstones.is_empty());
+
+        // Pin version 1, then shrink to 1 page at version 2.
+        let pin = store.pin();
+        assert_eq!(pin, 1);
+        store.install(vec![], 1);
+        {
+            let s = store.inner.lock().unwrap();
+            assert_eq!(s.tombstones.len(), 3);
+            // Pinned snapshot at v1 still sees all 4 pages; latest v2 sees only page 1.
+            assert_eq!(s.page_at(3, 1).unwrap()[0], 3);
+            assert!(s.page_at(3, 2).is_none());
+        }
+
+        // Regrow to 2 pages at version 3, rewriting page 2; page 3 and 4 stay tombstoned.
+        store.install(vec![(2, page(0x22))], 2);
+        assert_eq!(store.latest_page(2).unwrap()[0], 0x22);
+        assert!(store.latest_page(3).is_none());
+
+        // Unpin v1 and install version 4 (touching only page 1); all tombstones must reclaim.
+        store.unpin(pin);
+        store.install(vec![(1, page(0x11))], 2);
+        {
+            let s = store.inner.lock().unwrap();
+            assert!(s.tombstones.is_empty(), "tombstones were not reclaimed: {:?}", s.tombstones);
+            assert_eq!(s.versions.len(), 2, "stale truncated pages remained in versions map");
+            assert_eq!(s.page_at(1, 4).unwrap()[0], 0x11);
+            assert_eq!(s.page_at(2, 4).unwrap()[0], 0x22);
+        }
     }
 }
