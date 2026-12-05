@@ -53,31 +53,25 @@ pub async fn run(
     anyhow::ensure!(cfg.producers > 0, "need at least one producer");
     anyhow::ensure!(cfg.accounts > 0 && cfg.clients > 0 && !cfg.duration.is_zero(), "accounts, clients and duration must be positive");
     anyhow::ensure!(cfg.accounts as u128 <= (i64::MAX / INITIAL_BALANCE) as u128, "too many accounts");
-    struct StopOnDrop {
-        nodes: Vec<(&'static str, std::sync::Arc<SqlNode>)>,
-        tasks: Vec<tokio::task::AbortHandle>,
-    }
+    struct StopOnDrop(Vec<(&'static str, std::sync::Arc<SqlNode>)>);
     impl Drop for StopOnDrop {
         fn drop(&mut self) {
-            for t in &self.tasks {
-                t.abort();
-            }
-            for (_, n) in &self.nodes {
+            for (_, n) in &self.0 {
                 n.stop();
             }
         }
     }
-    let mut guard = StopOnDrop { nodes: Vec::new(), tasks: Vec::new() };
+    let mut nodes = StopOnDrop(Vec::new());
     for (role, count, producer) in [("producer", cfg.producers, true), ("writer", cfg.writers, false), ("reader", cfg.readers, false)] {
         for _ in 0..count {
             // Only producers snapshot, so readers and writers don't repeat their work.
             let snapshot_every = if producer { cfg.node.snapshot_every } else { 0 };
-            guard.nodes.push((role, SqlNode::start(make_logs().await?, SqlConfig { producer, snapshot_every, ..cfg.node.clone() })));
+            nodes.0.push((role, SqlNode::start(make_logs().await?, SqlConfig { producer, snapshot_every, ..cfg.node.clone() })));
         }
     }
     // Without writer nodes, clients submit to producers, which hand out outcomes on publishing.
     let client_role = if cfg.writers > 0 { "writer" } else { "producer" };
-    let writers: Vec<_> = guard.nodes.iter().filter(|(r, _)| *r == client_role).map(|(_, n)| n.clone()).collect();
+    let writers: Vec<_> = nodes.0.iter().filter(|(r, _)| *r == client_role).map(|(_, n)| n.clone()).collect();
 
     let t0 = Instant::now();
     for setup in [
@@ -91,7 +85,7 @@ pub async fn run(
         anyhow::ensure!(matches!(r.outcome, TxnOutcome::Committed { .. }), "setup failed: {:?}", r.outcome);
     }
     println!("created {} accounts in {:.2?}", cfg.accounts, t0.elapsed());
-    let before: Vec<_> = guard.nodes.iter().map(|(_, n)| snapshot_stats(n)).collect();
+    let before: Vec<_> = nodes.0.iter().map(|(_, n)| snapshot_stats(n)).collect();
 
     let deadline = Instant::now() + cfg.duration;
     let clients: Vec<_> = (0..cfg.clients)
@@ -132,8 +126,8 @@ pub async fn run(
             })
         })
         .collect();
-    guard.tasks.extend(clients.iter().map(|h| h.abort_handle()));
-    let nodes = &mut guard.nodes;
+    let _abort = crate::bench::AbortOnDrop(clients.iter().map(|h| h.abort_handle()).collect());
+    let nodes = &mut nodes.0;
     let (mut commit, mut result) = (Vec::new(), Vec::new());
     let (mut aborted, mut errors) = (0, 0);
     for h in clients {

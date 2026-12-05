@@ -155,19 +155,21 @@ pub(crate) fn account(i: usize) -> String {
     format!("acct/{i:06}")
 }
 
+pub(crate) struct AbortOnDrop(pub Vec<tokio::task::AbortHandle>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        for h in &self.0 {
+            h.abort();
+        }
+    }
+}
+
 async fn futures_join_all<F>(fs: impl IntoIterator<Item = F>) -> Vec<F::Output>
 where
     F: Future + Send + 'static,
     F::Output: Send + 'static,
 {
-    struct AbortOnDrop(Vec<tokio::task::AbortHandle>);
-    impl Drop for AbortOnDrop {
-        fn drop(&mut self) {
-            for h in &self.0 {
-                h.abort();
-            }
-        }
-    }
     let handles: Vec<_> = fs.into_iter().map(tokio::spawn).collect();
     let _abort = AbortOnDrop(handles.iter().map(|h| h.abort_handle()).collect());
     let mut out = Vec::with_capacity(handles.len());

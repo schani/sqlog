@@ -553,16 +553,8 @@ impl Remote {
 async fn parallel<T: Send + 'static>(
     futures: impl IntoIterator<Item = impl Future<Output = anyhow::Result<T>> + Send + 'static>,
 ) -> anyhow::Result<Vec<T>> {
-    struct AbortOnDrop(Vec<tokio::task::AbortHandle>);
-    impl Drop for AbortOnDrop {
-        fn drop(&mut self) {
-            for h in &self.0 {
-                h.abort();
-            }
-        }
-    }
     let handles: Vec<_> = futures.into_iter().map(tokio::spawn).collect();
-    let _abort = AbortOnDrop(handles.iter().map(|h| h.abort_handle()).collect());
+    let _abort = crate::bench::AbortOnDrop(handles.iter().map(|h| h.abort_handle()).collect());
     let mut results = Vec::new();
     let mut error = None;
     // Await every peer even when one fails: no detached run or partial result is a success.

@@ -174,13 +174,16 @@ async fn s3client_tls13_over_netem_slicing_key_norm_and_bucket_validation() {
     let tls_addr = tls_listener.local_addr().unwrap();
     let accepts = Arc::new(AtomicUsize::new(0));
     let (ku_tx, _) = tokio::sync::broadcast::channel::<()>(4);
+    let (close_tx, _) = tokio::sync::broadcast::channel::<()>(4);
     let accepts_bg = accepts.clone();
     let ku_bg = ku_tx.clone();
+    let close_bg = close_tx.clone();
     let tls_task = tokio::spawn(async move {
         while let Ok((tcp, _)) = tls_listener.accept().await {
             accepts_bg.fetch_add(1, Ordering::SeqCst);
             let acceptor = acceptor.clone();
             let mut ku_rx = ku_bg.subscribe();
+            let mut close_rx = close_bg.subscribe();
             tokio::spawn(async move {
                 let Ok(mut tls) = acceptor.accept(tcp).await else { return };
                 let Ok(mut back) = TcpStream::connect(s3_addr).await else { return };
@@ -190,6 +193,10 @@ async fn s3client_tls13_over_netem_slicing_key_norm_and_bucket_validation() {
                         Ok(()) = ku_rx.recv() => {
                             let _ = tls.get_mut().1.refresh_traffic_keys();
                             let _ = tls.flush().await;
+                        }
+                        Ok(()) = close_rx.recv() => {
+                            let _ = tls.shutdown().await;
+                            break;
                         }
                     }
                 }
@@ -243,12 +250,19 @@ async fn s3client_tls13_over_netem_slicing_key_norm_and_bucket_validation() {
     assert_eq!(listed, vec!["norm/k1".to_string()]);
     assert_eq!(accepts.load(Ordering::SeqCst), 1, "single TLS 1.3 connection must be reused across sliced KeyUpdate + requests");
 
+    // Trigger server-side TLS close_notify while the connection is idle in the pool.
+    let _ = close_tx.send(());
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let (b_close, e_close) = tls_client.get("norm/k1").await.unwrap().unwrap();
+    assert_eq!((b_close, e_close), (Bytes::from_static(b"world"), etag2.clone()));
+    assert_eq!(accepts.load(Ordering::SeqCst), 2, "closed TLS connection must be evicted and replaced on close_notify");
+
     // Abruptly sever the pooled TLS connection via NetEm kill_all() and verify clean recovery.
     ctrl.kill_all();
     tokio::time::sleep(Duration::from_millis(30)).await;
     let (b_after, e_after) = tls_client.get("norm/k1").await.unwrap().unwrap();
     assert_eq!((b_after, e_after), (Bytes::from_static(b"world"), etag2));
-    assert_eq!(accepts.load(Ordering::SeqCst), 2, "must re-dial exactly once after kill_all");
+    assert_eq!(accepts.load(Ordering::SeqCst), 3, "must re-dial exactly once after kill_all");
 
     // Relax slicing slightly and run a full 2-producer + 1-reader S3Log cluster over TLS 1.3 + NetEm!
     ctrl.apply(NetEmProfile {
