@@ -45,6 +45,12 @@ impl S2Log {
     /// Connects to `stream` in `basin`, creating the stream if it does not exist. With
     /// `retain_forever`, asks for records to stay until trimmed, which not every plan allows.
     pub async fn connect(basin: &str, stream: &str, token: &str, retain_forever: bool) -> anyhow::Result<Self> {
+        let base = format!("https://{basin}.b.s2.dev/v1");
+        Self::connect_base(&base, stream, token, retain_forever).await
+    }
+
+    /// Connects to `stream` at an explicit S2 API base URL (e.g. `https://<basin>.b.s2.dev/v1`).
+    pub async fn connect_base(base: &str, stream: &str, token: &str, retain_forever: bool) -> anyhow::Result<Self> {
         let mut headers = reqwest::header::HeaderMap::new();
         headers.insert("authorization", format!("Bearer {token}").parse()?);
         headers.insert("s2-format", "base64".parse()?);
@@ -53,7 +59,7 @@ impl S2Log {
             .timeout(Duration::from_secs(90))
             .pool_max_idle_per_host(64)
             .build()?;
-        let base = format!("https://{basin}.b.s2.dev/v1");
+        let base = base.trim_end_matches('/');
         let r = http.post(format!("{base}/streams")).json(&json!({ "stream": stream })).send().await?;
         if !(r.status().is_success() || r.status() == StatusCode::CONFLICT) {
             bail!("creating stream {stream}: {} {}", r.status(), r.text().await.unwrap_or_default());

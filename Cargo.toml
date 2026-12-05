@@ -39,3 +39,7 @@ zstd = "0.14.3"
 debug = 1
 # A panicking task must take the process down, not leave it running without its loops.
 panic = "abort"
+
+[dev-dependencies]
+hegeltest = "0.54.3"
+tokio-netem = "0.1.1"

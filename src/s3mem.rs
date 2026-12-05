@@ -178,7 +178,7 @@ fn list(store: &Store, bucket: &str, query: &str) -> Resp {
         return error(StatusCode::NOT_IMPLEMENTED, "NotImplemented");
     }
     let from = format!("{bucket}/{}", (&after).max(&prefix));
-    let start = if after > prefix { Excluded(from.as_str()) } else { Included(from.as_str()) };
+    let start = if !after.is_empty() && after >= prefix { Excluded(from.as_str()) } else { Included(from.as_str()) };
     let within = format!("{bucket}/{prefix}");
     let objects = store.objects.lock().unwrap();
     let mut page: Vec<_> = objects
@@ -188,7 +188,7 @@ fn list(store: &Store, bucket: &str, query: &str) -> Resp {
         .map(|(k, o)| (k[bucket.len() + 1..].to_string(), o.body.len(), o.etag.clone(), o.mtime))
         .collect();
     drop(objects);
-    let truncated = page.len() > max;
+    let truncated = max > 0 && page.len() > max;
     page.truncate(max);
     let mut x = String::with_capacity(200 + page.len() * 200);
     x.push_str(r#"<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">"#);

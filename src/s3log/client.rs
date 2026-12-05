@@ -300,7 +300,8 @@ impl Conn {
                     chunked = h.value.eq_ignore_ascii_case(b"chunked");
                     ensure!(chunked, "unsupported transfer-encoding");
                 } else if is("connection") {
-                    close |= h.value.eq_ignore_ascii_case(b"close");
+                    close |= std::str::from_utf8(h.value)
+                        .is_ok_and(|v| v.split(',').any(|tok| tok.trim().eq_ignore_ascii_case("close")));
                 } else if is("etag") {
                     etag = String::from_utf8_lossy(h.value).into_owned();
                 }
@@ -345,10 +346,12 @@ impl Conn {
                 self.inp.advance(n);
                 break;
             }
-            let end = n + usize::try_from(size)? + 2;
+            let size = usize::try_from(size)?;
+            let end = n.checked_add(size).and_then(|v| v.checked_add(2)).ok_or_else(|| anyhow!("chunk size overflow"))?;
             while self.inp.len() < end {
                 self.fill().await?;
             }
+            ensure!(&self.inp[end - 2..end] == b"\r\n", "missing CRLF after chunk");
             body.extend_from_slice(&self.inp[n..end - 2]);
             self.inp.advance(end);
         }

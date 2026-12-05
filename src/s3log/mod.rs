@@ -356,6 +356,8 @@ pub struct Replica<S> {
     log: S3Log,
     state: Mutex<S>,
     applied: Mutex<Applied>,
+    /// Serializes applying and producing effects, so effects are applied once, in order.
+    applier: tokio::sync::Mutex<()>,
     /// What the writer driving this replica has learned: see `drive`.
     pace: Mutex<Pace>,
     pub stats: Stats,
@@ -373,7 +375,14 @@ impl<S: StateMachine> Replica<S> {
     pub fn passive(log: S3Log, state: S) -> Arc<Self> {
         let applied = Applied { next: 1, last: String::new(), waiters: BTreeMap::new() };
         let pace = Mutex::new(Pace { wm: (String::new(), None), gap: Duration::from_millis(100), seen_at: std::time::Instant::now(), seen_next: 1 });
-        Arc::new(Self { log, state: Mutex::new(state), applied: Mutex::new(applied), pace, stats: Stats::default() })
+        Arc::new(Self {
+            log,
+            state: Mutex::new(state),
+            applied: Mutex::new(applied),
+            applier: tokio::sync::Mutex::new(()),
+            pace,
+            stats: Stats::default(),
+        })
     }
 
     pub fn state(&self) -> S {
@@ -429,8 +438,14 @@ impl<S: StateMachine> Replica<S> {
                 }
                 let pause = p.gap.mul_f64(rand::thread_rng().gen_range(2.0..3.0)).clamp(*stall.start(), *stall.end());
                 sleep(pause).await;
+                if let Ok(o) = rx.try_recv() {
+                    return Ok(Some(o));
+                }
                 if self.follow().await? {
                     return Ok(None);
+                }
+                if let Ok(o) = rx.try_recv() {
+                    return Ok(Some(o));
                 }
                 let wm = self.log.watermark().await?;
                 if wm.0 != p.wm.0 {
@@ -466,7 +481,8 @@ impl<S: StateMachine> Replica<S> {
 
     /// Applies every effect there is.
     pub async fn catch_up(&self) -> anyhow::Result<()> {
-        while self.follow().await? {}
+        let _g = self.applier.lock().await;
+        while self.follow_locked().await? {}
         Ok(())
     }
 
@@ -487,13 +503,19 @@ impl<S: StateMachine> Replica<S> {
 
     /// Applies the next effect; false if there is none yet.
     async fn follow(&self) -> anyhow::Result<bool> {
+        let _g = self.applier.lock().await;
+        self.follow_locked().await
+    }
+
+    /// Caller holds `applier`.
+    async fn follow_locked(&self) -> anyhow::Result<bool> {
         let n = self.progress().0;
         let Some(fx) = self.log.effect(n).await? else { return Ok(false) };
         self.apply(n, &fx);
         Ok(true)
     }
 
-    /// Re-executes effect `n`'s commands, which must give the recorded results.
+    /// Re-executes effect `n`'s commands, which must give the recorded results. Caller holds `applier`.
     fn apply(&self, n: u64, fx: &Effect) {
         let mut state = self.state.lock().unwrap();
         for t in &fx.txns {
@@ -506,9 +528,10 @@ impl<S: StateMachine> Replica<S> {
         self.resolve(n, fx);
     }
 
-    /// Records effect `n` as applied and resolves the waiters it decides.
+    /// Records effect `n` as applied and resolves the waiters it decides. Caller holds `applier`.
     fn resolve(&self, n: u64, fx: &Effect) {
         let mut a = self.applied.lock().unwrap();
+        assert_eq!(a.next, n, "effects must be applied in order");
         a.next = n + 1;
         a.last = fx.last.clone();
         for t in &fx.txns {
@@ -516,7 +539,12 @@ impl<S: StateMachine> Replica<S> {
                 let _ = tx.send(Outcome::Ran(t.result.clone()));
             }
         }
-        let undecided = a.waiters.split_off(&fx.last);
+        let mut undecided = a.waiters.split_off(&fx.last);
+        if let Some(dead_at_last) = undecided.remove(&fx.last) {
+            for tx in dead_at_last {
+                let _ = tx.send(Outcome::Dead);
+            }
+        }
         for tx in std::mem::replace(&mut a.waiters, undecided).into_values().flatten() {
             let _ = tx.send(Outcome::Dead);
         }
@@ -524,12 +552,13 @@ impl<S: StateMachine> Replica<S> {
 
     /// One producer cycle; false if there was nothing to do.
     async fn produce(&self, wm: &mut Watermark) -> anyhow::Result<bool> {
+        let _g = self.applier.lock().await;
         let mut t = std::time::Instant::now();
         let mut lap = |phase: usize| {
             self.stats.phase_us[phase].fetch_add(t.elapsed().as_micros() as u64, Relaxed);
             t = std::time::Instant::now();
         };
-        while self.follow().await? {}
+        while self.follow_locked().await? {}
         lap(0);
         // A value the watermark held before the listing is all safety needs, so the one we
         // just wrote will do. Otherwise read it: losing the race is fine.
