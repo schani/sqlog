@@ -154,9 +154,10 @@ fn sql_post_commit_append_errors_dedup_and_fx_recovery_under_netem() {
             snap: connect_s2(&p_reader.http_endpoint(), "snap").await,
         };
 
-        let p_cfg = SqlConfig { producer: true, snapshot_every: 6, epoch: Duration::from_millis(5), ..Default::default() };
-        let prod0 = SqlNode::start(p0_logs, p_cfg.clone());
-        let prod1 = SqlNode::start(p1_logs, p_cfg);
+        let p0_cfg = SqlConfig { producer: true, snapshot_every: 6, epoch: Duration::from_millis(5), ..Default::default() };
+        let p1_cfg = SqlConfig { producer: true, snapshot_every: 0, epoch: Duration::from_millis(5), ..Default::default() };
+        let prod0 = SqlNode::start(p0_logs, p0_cfg);
+        let prod1 = SqlNode::start(p1_logs, p1_cfg);
         let writer = SqlNode::start(
             writer_logs,
             SqlConfig { producer: false, snapshot_every: 0, epoch: Duration::from_millis(2), ..Default::default() },
@@ -193,6 +194,15 @@ fn sql_post_commit_append_errors_dedup_and_fx_recovery_under_netem() {
                 r.outcome
             );
         }
+
+        // Wait for prod0's async snapshot_loop to exercise the post-commit snap drop injector.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while p0_snap.committed_then_errored.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("expected at least 1 post-commit snap chunk drop on prod0");
 
         // Verify post-commit faults actually fired!
         assert_eq!(writer_cmd.committed_then_errored.load(Ordering::SeqCst), 4, "expected 4 post-commit cmd drops");

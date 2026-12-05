@@ -207,7 +207,9 @@ impl SqlNode {
     }
 
     fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) {
-        self.tasks.lock().unwrap().push(tokio::spawn(task).abort_handle());
+        let mut tasks = self.tasks.lock().unwrap();
+        tasks.retain(|t| !t.is_finished());
+        tasks.push(tokio::spawn(task).abort_handle());
     }
 
     /// Stops the node as a crash would: its loops end wherever they are, and clients waiting
@@ -1015,9 +1017,25 @@ fn authorize(ctx: AuthContext<'_>) -> Authorization {
     }
     let internal = |t: &str| t.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("_sqlog_"));
     match ctx.action {
+        // FTS5 internally queries `PRAGMA data_version` on `main` to check its shadow-table cache;
+        // executor connections never observe external writes in place, so its value is deterministic.
+        Pragma { pragma_name, pragma_value: None }
+            if pragma_name.eq_ignore_ascii_case("data_version")
+                && ctx.database_name.is_none_or(|d| d.eq_ignore_ascii_case("main")) =>
+        {
+            Authorization::Allow
+        }
         Transaction { .. } | Savepoint { .. } | Attach { .. } | Detach { .. } | Pragma { .. } => Authorization::Deny,
         CreateTempIndex { .. } | CreateTempTable { .. } | CreateTempTrigger { .. } | CreateTempView { .. } => Authorization::Deny,
         Read { .. } => Authorization::Allow,
+        // `ALTER TABLE ... RENAME/DROP COLUMN` internally updates `temp.sqlite_temp_master` to
+        // rewrite temp views/triggers; direct client writes are rejected by SQLite without
+        // `PRAGMA writable_schema`, and all mutating `PRAGMA`s and temp objects are denied.
+        Update { table_name, .. }
+            if table_name.eq_ignore_ascii_case("sqlite_temp_master") || table_name.eq_ignore_ascii_case("sqlite_temp_schema") =>
+        {
+            Authorization::Allow
+        }
         _ if ctx.database_name.is_some_and(|d| d.eq_ignore_ascii_case("temp")) => Authorization::Deny,
         Function { function_name } if ["load_extension", "total_changes"].iter().any(|f| function_name.eq_ignore_ascii_case(f)) => {
             Authorization::Deny

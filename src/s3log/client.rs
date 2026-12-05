@@ -355,10 +355,12 @@ impl Conn {
                 self.inp.advance(n);
                 break;
             }
-            let end = n + usize::try_from(size)? + 2;
+            let size = usize::try_from(size)?;
+            let end = n.checked_add(size).and_then(|x| x.checked_add(2)).context("chunk size overflow")?;
             while self.inp.len() < end {
                 self.fill().await?;
             }
+            ensure!(&self.inp[end - 2..end] == b"\r\n", "missing chunk CRLF");
             body.extend_from_slice(&self.inp[n..end - 2]);
             self.inp.advance(end);
         }
