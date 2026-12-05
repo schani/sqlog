@@ -20,13 +20,16 @@ pub const VFS_NAME: &str = "sqlog";
 pub type Page = Arc<[u8]>;
 
 struct Inner {
-    /// Page number (1-based) to versions, ascending.
-    versions: HashMap<u32, Vec<(u64, Page)>>,
+    /// Page number (1-based) to versions, ascending. `None` is a tombstone written when a
+    /// page is truncated, so regrowing never resurrects pre-truncate bytes.
+    versions: HashMap<u32, Vec<(u64, Option<Page>)>>,
     /// Database size in pages per version, ascending.
     sizes: Vec<(u64, u32)>,
     latest: u64,
     pending: HashMap<u32, Page>,
     pending_size: Option<u32>,
+    /// Lowest size reached via `truncate` in the current pending overlay.
+    pending_min_size: Option<u32>,
     /// Pinned version to number of pins.
     pins: BTreeMap<u64, usize>,
 }
@@ -39,7 +42,7 @@ impl Inner {
     fn page_at(&self, pgno: u32, v: u64) -> Option<&Page> {
         let vs = self.versions.get(&pgno)?;
         let i = vs.partition_point(|(s, _)| *s <= v);
-        (i > 0).then(|| &vs[i - 1].1)
+        (i > 0).then(|| vs[i - 1].1.as_ref()).flatten()
     }
 
     fn size_at(&self, v: u64) -> u32 {
@@ -50,7 +53,13 @@ impl Inner {
     /// `None` is the executor's view: pending overlay over the latest version.
     fn page(&self, pgno: u32, view: Option<u64>) -> Option<&Page> {
         match view {
-            None => self.pending.get(&pgno).or_else(|| self.page_at(pgno, self.latest)),
+            None => self.pending.get(&pgno).or_else(|| {
+                if self.pending_min_size.is_some_and(|m| pgno > m) {
+                    None
+                } else {
+                    self.page_at(pgno, self.latest)
+                }
+            }),
             Some(v) => self.page_at(pgno, v),
         }
     }
@@ -72,6 +81,7 @@ impl PageStore {
                 latest: 0,
                 pending: HashMap::new(),
                 pending_size: None,
+                pending_min_size: None,
                 pins: BTreeMap::new(),
             }),
         })
@@ -145,6 +155,8 @@ impl PageStore {
     fn truncate(&self, pages: u32) {
         let mut s = self.inner.lock().unwrap();
         s.pending.retain(|&p, _| p <= pages);
+        let base_size = s.size_at(s.latest);
+        s.pending_min_size = Some(s.pending_min_size.unwrap_or(base_size).min(pages));
         s.pending_size = Some(pages);
     }
 
@@ -172,9 +184,23 @@ impl PageStore {
     /// The executor's uncommitted pages, sorted, and the resulting database size.
     pub fn pending(&self) -> (Vec<(u32, Page)>, u32) {
         let s = self.inner.lock().unwrap();
+        let size = s.size(None);
         let mut pages: Vec<_> = s.pending.iter().map(|(&p, d)| (p, d.clone())).collect();
+        // If the overlay truncated below `size` and later regrew sparsely without rewriting
+        // an intermediate page that existed in `latest`, include a zero page so followers
+        // installing this effect agree with `commit_pending()`.
+        if let Some(min_size) = s.pending_min_size
+            && size > min_size
+        {
+            let zero: Page = vec![0; PAGE_SIZE].into();
+            for pgno in (min_size + 1)..=size {
+                if !s.pending.contains_key(&pgno) && s.page_at(pgno, s.latest).is_some() {
+                    pages.push((pgno, zero.clone()));
+                }
+            }
+        }
         pages.sort_by_key(|(p, _)| *p);
-        (pages, s.size(None))
+        (pages, size)
     }
 
     pub fn pending_bytes(&self) -> usize {
@@ -185,35 +211,55 @@ impl PageStore {
         let mut s = self.inner.lock().unwrap();
         s.pending.clear();
         s.pending_size = None;
+        s.pending_min_size = None;
     }
 
     /// Commits the pending overlay as the next version.
     pub fn commit_pending(&self) -> u64 {
-        let (pages, size) = self.pending();
-        self.discard_pending();
-        self.install(pages, size)
+        let mut s = self.inner.lock().unwrap();
+        let mut pages: Vec<_> = s.pending.drain().collect();
+        pages.sort_by_key(|(p, _)| *p);
+        let size = s.pending_size.take().unwrap_or_else(|| s.size_at(s.latest));
+        let min_size = s.pending_min_size.take();
+        let v = s.latest + 1;
+        Self::install_locked(&mut s, v, pages, size, min_size)
     }
 
     /// Installs `pages` as the next version and drops versions no snapshot can see.
     pub fn install(&self, pages: Vec<(u32, Page)>, size: u32) -> u64 {
-        let v = self.latest() + 1;
-        self.install_at(v, pages, size)
+        let mut s = self.inner.lock().unwrap();
+        let v = s.latest + 1;
+        Self::install_locked(&mut s, v, pages, size, None)
     }
 
     /// Installs `pages` as version `v`, which must be past the latest.
     pub fn install_at(&self, v: u64, pages: Vec<(u32, Page)>, size: u32) -> u64 {
         let mut s = self.inner.lock().unwrap();
+        Self::install_locked(&mut s, v, pages, size, None)
+    }
+
+    fn install_locked(s: &mut Inner, v: u64, pages: Vec<(u32, Page)>, size: u32, min_size: Option<u32>) -> u64 {
         assert!(v > s.latest, "version {v} is not past {}", s.latest);
         s.latest = v;
         s.sizes.push((v, size));
         let floor = s.pins.keys().next().copied().unwrap_or(v).min(v);
+        let truncate_above = min_size.map_or(size, |m| m.min(size));
         for (pgno, page) in pages {
-            let vs = s.versions.entry(pgno).or_default();
-            vs.push((v, page));
-            let keep_from = vs.partition_point(|(s, _)| *s <= floor).saturating_sub(1);
-            vs.drain(..keep_from);
+            if pgno <= size {
+                s.versions.entry(pgno).or_default().push((v, Some(page)));
+            }
         }
-        let keep_from = s.sizes.partition_point(|(s, _)| *s <= floor).saturating_sub(1);
+        // Any existing page past `truncate_above` not rewritten in `v` becomes a tombstone,
+        // and entries with no remaining pinned or live versions are reclaimed.
+        s.versions.retain(|&pgno, vs| {
+            if pgno > truncate_above && vs.last().is_some_and(|(ver, p)| *ver < v && p.is_some()) {
+                vs.push((v, None));
+            }
+            let keep_from = vs.partition_point(|(ver, _)| *ver <= floor).saturating_sub(1);
+            vs.drain(..keep_from);
+            !(vs.len() == 1 && vs[0].1.is_none())
+        });
+        let keep_from = s.sizes.partition_point(|(ver, _)| *ver <= floor).saturating_sub(1);
         s.sizes.drain(..keep_from);
         v
     }
@@ -540,5 +586,36 @@ mod tests {
         drop(w);
         let w = exec("t2");
         assert_eq!(w.query_row("SELECT count(*) FROM t", [], |row| row.get::<_, i64>(0)).unwrap(), 0);
+    }
+
+    #[test]
+    fn truncate_and_sparse_regrow_pending_matches_commit_pending() {
+        let primary = PageStore::new();
+        let follower = PageStore::new();
+
+        // Populate 5 distinct pages at version 1.
+        for pg in 1..=5u32 {
+            primary.write((pg as usize - 1) * PAGE_SIZE, &vec![pg as u8; PAGE_SIZE]);
+        }
+        let (p1, s1) = primary.pending();
+        primary.commit_pending();
+        follower.install(p1, s1);
+        assert_eq!(primary.digest(), follower.digest());
+
+        // Truncate down to 2 pages, then sparsely write page 5 (leaving 3 and 4 unwritten).
+        primary.truncate(2);
+        primary.write(4 * PAGE_SIZE, &vec![0xAB; PAGE_SIZE]);
+
+        let (p2, s2) = primary.pending();
+        primary.commit_pending();
+        follower.install(p2, s2);
+
+        assert_eq!(primary.latest_size(), 5);
+        assert_eq!(follower.latest_size(), 5);
+        assert_eq!(primary.capture(), follower.capture(), "follower must match primary after truncate + sparse regrow");
+        assert_eq!(primary.digest(), follower.digest());
+        // Pages 3 and 4 must be all zeros, not pre-truncate data.
+        assert_eq!(primary.capture()[2].as_ref(), &[0u8; PAGE_SIZE]);
+        assert_eq!(primary.capture()[3].as_ref(), &[0u8; PAGE_SIZE]);
     }
 }

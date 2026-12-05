@@ -521,12 +521,15 @@ fn s2log_sql_nodes_with_snapshots_under_netem(tc: TestCase) {
             .chain([writer.clone(), reader.clone(), late_reader.clone()])
             .collect();
 
-        // Wait for every node to apply past the barrier's fx_seq.
+        // Wait for every node to apply past the barrier's cmd_seq and fx_seq.
         let target_fx = barrier.fx_seq + 1;
         for (i, n) in all_nodes.iter().enumerate() {
-            tokio::time::timeout(Duration::from_secs(10), n.wait_fx(target_fx))
-                .await
-                .unwrap_or_else(|_| panic!("sql node {i} failed to catch up to fx {target_fx} (at {:?})", n.progress()));
+            tokio::time::timeout(Duration::from_secs(10), async {
+                n.wait_cmd(barrier.cmd_seq + 1).await;
+                n.wait_fx(target_fx).await;
+            })
+            .await
+            .unwrap_or_else(|_| panic!("sql node {i} failed to catch up to fx {target_fx} (at {:?})", n.progress()));
         }
         // Let any in-flight snapshot announcements settle so all nodes reach the exact same fx_next.
         let max_fx = all_nodes.iter().map(|n| n.progress().fx_next).max().unwrap();
@@ -868,9 +871,12 @@ impl SqlChaosEnv {
 
             let target_fx = barrier.fx_seq + 1;
             for (i, n) in all_nodes.iter().enumerate() {
-                tokio::time::timeout(Duration::from_secs(10), n.wait_fx(target_fx))
-                    .await
-                    .unwrap_or_else(|_| panic!("sql chaos node {i} stalled at {:?} (want fx {target_fx})", n.progress()));
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    n.wait_cmd(barrier.cmd_seq + 1).await;
+                    n.wait_fx(target_fx).await;
+                })
+                .await
+                .unwrap_or_else(|_| panic!("sql chaos node {i} stalled at {:?} (want fx {target_fx})", n.progress()));
             }
             let max_fx = all_nodes.iter().map(|n| n.progress().fx_next).max().unwrap();
             for n in &all_nodes {
