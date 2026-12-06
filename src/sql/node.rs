@@ -288,7 +288,11 @@ impl SqlNode {
     // --- writer ------------------------------------------------------------------------
 
     async fn write_loop(self: Arc<Self>, mut rx: mpsc::UnboundedReceiver<Pending>) {
-        while let Some(first) = rx.recv().await {
+        let mut carry = None;
+        while let Some(first) = match carry.take() {
+            Some(p) => Some(p),
+            None => rx.recv().await,
+        } {
             let deadline = Instant::now() + self.config.epoch;
             let mut size = txn_size(&first.txn);
             let mut batch = vec![first];
@@ -300,7 +304,12 @@ impl SqlNode {
                         _ => break,
                     },
                 };
-                size += txn_size(&next.txn);
+                let next_size = txn_size(&next.txn);
+                if size + next_size > self.config.max_batch_bytes {
+                    carry = Some(next);
+                    break;
+                }
+                size += next_size;
                 batch.push(next);
             }
             self.append_commands(batch).await;
@@ -1116,8 +1125,19 @@ fn authorize(ctx: AuthContext<'_>) -> Authorization {
     }
 }
 
+fn json_size(v: &Json) -> usize {
+    match v {
+        Json::Null | Json::Bool(_) => 4,
+        Json::Number(_) => 16,
+        Json::String(s) => 4 + s.len(),
+        Json::Array(a) => 4 + a.iter().map(json_size).sum::<usize>(),
+        Json::Object(m) => 4 + m.iter().map(|(k, v)| 4 + k.len() + json_size(v)).sum::<usize>(),
+    }
+}
+
 fn txn_size(t: &SqlTxn) -> usize {
-    t.stmts.iter().map(|s| 16 + s.sql.len() + s.params.len() * 16).sum::<usize>() + t.js.as_ref().map_or(0, |c| c.len() + t.args.to_string().len())
+    t.stmts.iter().map(|s| 16 + s.sql.len() + s.params.iter().map(json_size).sum::<usize>()).sum::<usize>()
+        + t.js.as_ref().map_or(0, |c| c.len() + json_size(&t.args))
 }
 
 pub fn json_to_sql(v: &Json) -> SqlValue {

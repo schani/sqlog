@@ -211,15 +211,19 @@ impl Node {
     }
 
     async fn write_loop(self: Arc<Self>, mut rx: mpsc::UnboundedReceiver<Pending>) {
-        while let Some(first) = rx.recv().await {
-            let batch = self.collect_batch(first, &mut rx).await;
+        let mut carry = None;
+        while let Some(first) = match carry.take() {
+            Some(p) => Some(p),
+            None => rx.recv().await,
+        } {
+            let batch = self.collect_batch(first, &mut rx, &mut carry).await;
             self.commit(batch).await;
         }
     }
 
     /// Collects transactions for one epoch. Transactions that queued while the previous
     /// append was in flight are taken immediately (group commit).
-    async fn collect_batch(&self, first: Pending, rx: &mut mpsc::UnboundedReceiver<Pending>) -> Vec<Pending> {
+    async fn collect_batch(&self, first: Pending, rx: &mut mpsc::UnboundedReceiver<Pending>, carry: &mut Option<Pending>) -> Vec<Pending> {
         let deadline = Instant::now() + self.config.epoch;
         let mut size = approx_size(&first.0);
         let mut batch = vec![first];
@@ -231,7 +235,12 @@ impl Node {
                     _ => break,
                 },
             };
-            size += approx_size(&next.0);
+            let next_size = approx_size(&next.0);
+            if size + next_size > self.config.max_batch_bytes {
+                *carry = Some(next);
+                break;
+            }
+            size += next_size;
             batch.push(next);
         }
         batch
